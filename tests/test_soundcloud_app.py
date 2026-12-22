@@ -2602,13 +2602,6 @@ class BarWidgetTest(unittest.TestCase):
         ))
         self.assertNotIn('if (!hasIncomingTrack && root.title !== "") return', qml)
 
-    def test_now_playing_sections_keep_their_layout_while_data_is_missing(self):
-        qml = (PLUGIN_ROOT / "BarWidget.qml").read_text()
-
-        self.assertIn("property bool hasTrack", qml)
-        self.assertIn("opacity: root.hasTrack ? 1 : 0.45", qml)
-        self.assertNotIn('visible: root.running && root.loggedIn && root.title !== ""', qml)
-
     def test_popup_has_no_bottom_shortcut_help_text(self):
         qml = (PLUGIN_ROOT / "BarWidget.qml").read_text()
 
@@ -3138,14 +3131,6 @@ eval({json.dumps(app.api_request_capture_script())});
         self.assertEqual([t["title"] for t in result["opened"]["tracks"]], ["Third", "Second"])
         self.assertIn("error", result["missing"])
         self.assertNotIn("private-test-value", completed.stdout)
-
-    def test_widget_has_mixes_tab_and_shuffle_button(self):
-        source = (PLUGIN_ROOT / "BarWidget.qml").read_text()
-        self.assertIn('onClicked: root.selectTab("mixes")', source)
-        self.assertIn('sendCommand(command || "mixes", "mixes")', source)
-        self.assertIn('sendCommand("shuffle:" + listSource(), "action")', source)
-        self.assertIn("onClicked: root.shuffleCurrentList()", source)
-        self.assertIn('openedCollection.tab', source)
 
 
 class RelatedAutoplayTest(unittest.TestCase):

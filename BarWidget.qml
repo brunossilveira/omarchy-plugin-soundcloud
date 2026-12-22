@@ -29,6 +29,7 @@ BarWidget {
   property bool selectionBusy: false
   property int activeSelectionRequestId: 0
   property string selectedTab: "home"
+  property string lastLibraryTab: "likes"
   property var tracks: []
   property var homeTracks: []
   property var feedTracks: []
@@ -76,6 +77,7 @@ BarWidget {
   property string socketBuffer: ""
   readonly property int maxSocketFrameChars: 524288
   property bool hasTrack: title !== ""
+  readonly property bool signedIn: running && loggedIn
   readonly property var activeSocket: socketLoader.item
   readonly property bool backendConnected: !!(activeSocket && activeSocket.connected)
 
@@ -129,6 +131,8 @@ BarWidget {
   function isPageTab(tab) { return tab === "home" || tab === "feed" }
 
   function isAccountTab(tab) { return tab === "likes" || tab === "history" }
+
+  function isLibraryTab(tab) { return isAccountTab(tab) || tab === "mixes" }
 
   // Lists that load more as you scroll.
   function isPagedTab(tab) { return isPageTab(tab) || isAccountTab(tab) }
@@ -197,6 +201,7 @@ BarWidget {
   }
 
   function selectTab(tab) {
+    if (isLibraryTab(tab)) lastLibraryTab = tab
     if (tab === "search") {
       selectedTab = tab
       tracks = collectionOpenIn("search") ? collectionTracks : searchTracks
@@ -741,7 +746,7 @@ BarWidget {
   readonly property bool showNowPlaying: hasBarDetails && root.setting("showTitle", true) !== false
   readonly property bool showBarArt: showNowPlaying && root.artDataUrl !== ""
 
-  readonly property bool showBarControls: hasBarDetails && root.running && root.loggedIn
+  readonly property bool showBarControls: hasBarDetails && root.signedIn
     && root.setting("showControls", true) !== false
 
   Row {
@@ -961,11 +966,13 @@ BarWidget {
 
       Row {
         width: parent.width
-        spacing: Style.space(10)
+        spacing: Style.space(12)
+        visible: !root.signedIn || root.hasTrack
 
         BorderSurface {
-          width: Style.space(68)
-          height: Style.space(68)
+          id: playerArtwork
+          width: Style.space(88)
+          height: width
           radius: Style.spacing.labelGap
           color: Style.normalFillFor(root.bar.foreground, Commons.Color.accent)
           borderSpec: Border.controlSpec("normal", root.bar.foreground, Commons.Color.accent)
@@ -993,112 +1000,141 @@ BarWidget {
         }
 
         Column {
-          width: parent.width - Style.space(78)
-            - (likeButton.visible ? likeButton.width + parent.spacing : 0)
+          width: parent.width - playerArtwork.width - parent.spacing
           anchors.verticalCenter: parent.verticalCenter
-          spacing: Style.space(3)
+          spacing: Style.space(5)
 
-          Text {
+          Row {
             width: parent.width
-            textFormat: Text.PlainText
-            text: root.title || (root.running && root.loggedIn ? "Nothing playing" : "SoundCloud")
-            color: root.bar.foreground
-            font.family: root.bar.fontFamily
-            font.pixelSize: Style.font.subtitle
-            font.bold: true
-            elide: Text.ElideRight
+            spacing: Style.space(10)
+
+            Text {
+              width: parent.width - (likeButton.visible ? likeButton.width + parent.spacing : 0)
+              textFormat: Text.PlainText
+              text: root.title || "SoundCloud"
+              color: root.bar.foreground
+              font.family: root.bar.fontFamily
+              font.pixelSize: Style.font.subtitle
+              font.bold: true
+              elide: Text.ElideRight
+            }
+
+            Text {
+              id: likeButton
+              anchors.verticalCenter: parent.verticalCenter
+              visible: root.signedIn && root.playbackId !== ""
+              textFormat: Text.PlainText
+              text: "󰋑"
+              color: root.liked ? Commons.Color.accent : root.bar.foreground
+              opacity: root.likeBusy ? 0.5 : 1
+              font.family: root.bar.fontFamily
+              font.pixelSize: Style.font.icon
+
+              MouseArea {
+                anchors.fill: parent
+                anchors.margins: -Style.space(4)
+                cursorShape: Qt.PointingHandCursor
+                enabled: !root.likeBusy
+                onClicked: root.toggleLike()
+              }
+            }
           }
 
           Text {
             width: parent.width
             textFormat: Text.PlainText
-            text: SoundCloudModel.pendingLabel(root.playbackState) || root.artist || (!root.running ? (root.launchingBackend ? "Connecting…" : "Not connected") : (!root.loggedIn ? "Sign in once to continue" : "Nothing playing"))
+            text: SoundCloudModel.pendingLabel(root.playbackState) || root.artist || (!root.running ? (root.launchingBackend ? "Connecting…" : "Not connected") : (!root.loggedIn ? "Sign in once to continue" : ""))
             color: root.dim
             font.family: root.bar.fontFamily
             font.pixelSize: Style.font.bodySmall
             elide: Text.ElideRight
           }
-        }
 
-        Text {
-          id: likeButton
-          anchors.verticalCenter: parent.verticalCenter
-          visible: root.running && root.loggedIn && root.playbackId !== ""
-          textFormat: Text.PlainText
-          text: "󰋑"
-          color: root.liked ? Commons.Color.accent : root.bar.foreground
-          opacity: root.likeBusy ? 0.5 : 1
-          font.family: root.bar.fontFamily
-          font.pixelSize: Style.font.icon
+          Item {
+            width: parent.width
+            height: playbackControls.implicitHeight
+            visible: root.signedIn
 
-          MouseArea {
-            anchors.fill: parent
-            anchors.margins: -Style.space(4)
-            cursorShape: Qt.PointingHandCursor
-            enabled: !root.likeBusy
-            onClicked: root.toggleLike()
+            Row {
+              id: playbackControls
+              spacing: Style.space(4)
+
+              Button {
+                anchors.verticalCenter: parent.verticalCenter
+                iconText: "󰒮"
+                foreground: root.bar.foreground
+                enabled: !root.actionBusy
+                opacity: enabled ? 1 : 0.4
+                onClicked: root.runAction("previous")
+              }
+              Rectangle {
+                anchors.verticalCenter: parent.verticalCenter
+                width: Style.space(36)
+                height: width
+                radius: width / 2
+                color: playPauseMouse.containsMouse ? Qt.lighter(Commons.Color.accent, 1.15) : Commons.Color.accent
+                enabled: !root.actionBusy
+                opacity: enabled ? 1 : 0.4
+
+                Text {
+                  anchors.centerIn: parent
+                  textFormat: Text.PlainText
+                  text: root.playIcon
+                  color: root.bar.background
+                  font.family: root.bar.fontFamily
+                  font.pixelSize: Style.font.iconLarge
+                }
+
+                MouseArea {
+                  id: playPauseMouse
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: root.runAction("play-pause")
+                }
+              }
+              Button {
+                anchors.verticalCenter: parent.verticalCenter
+                iconText: "󰒭"
+                foreground: root.bar.foreground
+                enabled: !root.actionBusy
+                opacity: enabled ? 1 : 0.4
+                onClicked: root.runAction("next")
+              }
+            }
+
+            Row {
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              spacing: Style.space(6)
+
+              Text {
+                anchors.verticalCenter: parent.verticalCenter
+                textFormat: Text.PlainText
+                text: "󰕾"
+                color: root.dim
+                font.family: root.bar.fontFamily
+                font.pixelSize: Style.font.icon
+              }
+
+              PanelSlider {
+                anchors.verticalCenter: parent.verticalCenter
+                width: Style.space(110)
+                bar: root.bar
+                value: root.volume
+                step: 0.01
+                onMoved: function(value) { root.setVolume(value) }
+                onReleased: function(value) { root.setVolume(value) }
+              }
+            }
           }
         }
-      }
-
-      Row {
-        anchors.horizontalCenter: parent.horizontalCenter
-        spacing: Style.space(7)
-        visible: root.running && root.loggedIn
-        opacity: root.hasTrack ? 1 : 0.45
-
-        Button {
-          iconText: "󰒮"
-          foreground: root.bar.foreground
-          enabled: !root.actionBusy && root.hasTrack
-          opacity: enabled ? 1 : 0.4
-          onClicked: root.runAction("previous")
-        }
-        Rectangle {
-          anchors.verticalCenter: parent.verticalCenter
-          width: Style.space(40)
-          height: width
-          radius: width / 2
-          color: playPauseMouse.containsMouse ? Qt.lighter(Commons.Color.accent, 1.15) : Commons.Color.accent
-          enabled: !root.actionBusy && root.hasTrack
-          opacity: enabled ? 1 : 0.4
-
-          Text {
-            anchors.centerIn: parent
-            textFormat: Text.PlainText
-            text: root.playIcon
-            color: root.bar.background
-            font.family: root.bar.fontFamily
-            font.pixelSize: Style.font.iconLarge
-          }
-
-          MouseArea {
-            id: playPauseMouse
-            anchors.fill: parent
-            hoverEnabled: true
-            cursorShape: Qt.PointingHandCursor
-            onClicked: root.runAction("play-pause")
-          }
-        }
-        Button {
-          iconText: "󰒭"
-          foreground: root.bar.foreground
-          enabled: !root.actionBusy && root.hasTrack
-          opacity: enabled ? 1 : 0.4
-          onClicked: root.runAction("next")
-        }
-      }
-
-      PanelSeparator {
-        visible: root.running && root.loggedIn
-        foreground: root.bar.foreground
       }
 
       Column {
         width: parent.width
         spacing: Style.space(3)
-        visible: root.running && root.loggedIn
-        opacity: root.hasTrack ? 1 : 0.45
+        visible: root.signedIn && root.hasTrack
 
         Canvas {
           id: waveform
@@ -1154,7 +1190,7 @@ BarWidget {
           MouseArea {
             anchors.fill: parent
             cursorShape: Qt.PointingHandCursor
-            enabled: root.hasTrack && root.duration > 0 && !root.actionBusy
+            enabled: root.duration > 0 && !root.actionBusy
             onClicked: function(mouse) {
               var ratio = Math.max(0, Math.min(1, mouse.x / width))
               root.position = root.duration * ratio
@@ -1187,104 +1223,55 @@ BarWidget {
         }
       }
 
-      Row {
-        width: parent.width
-        spacing: Style.space(8)
-        visible: root.running && root.loggedIn
-
-        Text {
-          id: volumeIcon
-          anchors.verticalCenter: parent.verticalCenter
-          textFormat: Text.PlainText
-          text: "󰕾"
-          color: root.dim
-          font.family: root.bar.fontFamily
-          font.pixelSize: Style.font.icon
-        }
-
-        PanelSlider {
-          anchors.verticalCenter: parent.verticalCenter
-          width: parent.width - volumeIcon.width - volumePercent.width - parent.spacing * 2
-          bar: root.bar
-          value: root.volume
-          step: 0.01
-          onMoved: function(value) { root.setVolume(value) }
-          onReleased: function(value) { root.setVolume(value) }
-        }
-
-        Text {
-          id: volumePercent
-          anchors.verticalCenter: parent.verticalCenter
-          width: Style.space(34)
-          horizontalAlignment: Text.AlignRight
-          textFormat: Text.PlainText
-          text: Math.round(root.volume * 100) + "%"
-          color: root.dim
-          font.family: root.bar.fontFamily
-          font.pixelSize: Style.font.caption
-        }
-      }
-
-      Row {
-        spacing: Style.space(4)
-        visible: root.running && root.loggedIn
-
-        Button {
-          text: "Home"
-          foreground: root.bar.foreground
-          enabled: !root.actionBusy
-          selected: root.selectedTab === "home"
-          onClicked: root.selectTab("home")
-        }
-
-        Button {
-          text: "Feed"
-          foreground: root.bar.foreground
-          enabled: !root.actionBusy
-          selected: root.selectedTab === "feed"
-          onClicked: root.selectTab("feed")
-        }
-
-        Button {
-          text: "Likes"
-          foreground: root.bar.foreground
-          selected: root.selectedTab === "likes"
-          onClicked: root.selectTab("likes")
-        }
-
-        Button {
-          text: "History"
-          foreground: root.bar.foreground
-          selected: root.selectedTab === "history"
-          onClicked: root.selectTab("history")
-        }
-
-        Button {
-          text: "Mixes"
-          foreground: root.bar.foreground
-          selected: root.selectedTab === "mixes"
-          onClicked: root.selectTab("mixes")
-        }
-
-        Button {
-          text: "Search"
-          foreground: root.bar.foreground
-          selected: root.selectedTab === "search"
-          onClicked: root.selectTab("search")
-        }
-      }
-
       Item {
         width: parent.width
-        height: listActions.implicitHeight
-        visible: root.running && root.loggedIn
+        height: tabRow.implicitHeight
+        visible: root.signedIn
 
         Row {
-          id: listActions
+          id: tabRow
           spacing: Style.space(4)
 
           Button {
+            text: "Home"
+            foreground: root.bar.foreground
+            enabled: !root.actionBusy
+            selected: root.selectedTab === "home"
+            onClicked: root.selectTab("home")
+          }
+
+          Button {
+            text: "Feed"
+            foreground: root.bar.foreground
+            enabled: !root.actionBusy
+            selected: root.selectedTab === "feed"
+            onClicked: root.selectTab("feed")
+          }
+
+          Button {
+            text: "Library"
+            foreground: root.bar.foreground
+            selected: root.isLibraryTab(root.selectedTab)
+            onClicked: root.selectTab(root.lastLibraryTab)
+          }
+        }
+
+        Row {
+          anchors.right: parent.right
+          anchors.verticalCenter: parent.verticalCenter
+          spacing: Style.space(4)
+
+          Button {
+            iconText: "󰍉"
+            tooltipText: "Search"
+            foreground: root.bar.foreground
+            selected: root.selectedTab === "search"
+            onClicked: root.selectTab("search")
+          }
+
+          Button {
             iconText: "󰑐"
+            tooltipText: "Refresh this list"
             foreground: root.bar.foreground
             enabled: !root.actionBusy
             onClicked: root.refreshCurrentList()
@@ -1292,19 +1279,48 @@ BarWidget {
 
           Button {
             iconText: "󰒝"
+            tooltipText: "Shuffle this list"
             foreground: root.bar.foreground
             enabled: root.canShuffle && !root.actionBusy
             opacity: enabled ? 1 : 0.4
             onClicked: root.shuffleCurrentList()
           }
         }
+      }
 
-        // Opens SoundCloud's Library in the browser, so it sits apart from the in-popup tabs.
+      PanelSeparator {
+        visible: root.signedIn
+        foreground: root.bar.foreground
+      }
+
+      Item {
+        width: parent.width
+        height: libraryRow.implicitHeight
+        visible: root.signedIn && root.isLibraryTab(root.selectedTab)
+          && !root.collectionOpenIn(root.selectedTab)
+
+        Row {
+          id: libraryRow
+          spacing: Style.space(6)
+
+          Repeater {
+            model: [["likes", "Likes"], ["history", "History"], ["mixes", "Mixes"]]
+            delegate: Button {
+              required property var modelData
+              text: modelData[1]
+              fontSize: Style.font.bodySmall
+              foreground: root.bar.foreground
+              selected: root.selectedTab === modelData[0]
+              onClicked: root.selectTab(modelData[0])
+            }
+          }
+        }
+
         Button {
           anchors.right: parent.right
-          anchors.rightMargin: Style.space(6)
-          text: "Library ↗"
-          foreground: root.bar.foreground
+          text: "Open on web ↗"
+          fontSize: Style.font.bodySmall
+          foreground: root.dim
           onClicked: {
             Quickshell.execDetached(["omarchy", "launch", "browser", "https://soundcloud.com/you/library"])
             root.close()
@@ -1315,7 +1331,7 @@ BarWidget {
       TextField {
         id: searchField
         width: parent.width
-        visible: root.running && root.loggedIn && root.selectedTab === "search"
+        visible: root.signedIn && root.selectedTab === "search"
         foreground: root.bar.foreground
         accent: Commons.Color.accent
         placeholderText: root.searchKind === "playlists" ? "Search SoundCloud playlists"
@@ -1337,6 +1353,7 @@ BarWidget {
           delegate: Button {
             required property var modelData
             text: modelData[1]
+            fontSize: Style.font.bodySmall
             foreground: root.bar.foreground
             selected: root.searchKind === modelData[0]
             onClicked: root.setSearchKind(modelData[0])
@@ -1347,7 +1364,7 @@ BarWidget {
       Row {
         width: parent.width
         spacing: Style.space(8)
-        visible: root.running && root.loggedIn && root.collectionOpenIn(root.selectedTab)
+        visible: root.signedIn && root.collectionOpenIn(root.selectedTab)
 
         Button {
           id: collectionBack
@@ -1373,7 +1390,7 @@ BarWidget {
         width: parent.width
         height: Math.max(0, parent.height - y - (errorText.visible
           ? errorText.implicitHeight + parent.spacing : 0))
-        visible: root.running && root.loggedIn
+        visible: root.signedIn
 
         ListView {
           id: trackList
@@ -1590,7 +1607,7 @@ BarWidget {
 
       Button {
         anchors.horizontalCenter: parent.horizontalCenter
-        visible: !root.running || !root.loggedIn
+        visible: !root.signedIn
         text: root.running ? "Show SoundCloud sign in" : "Connect"
         foreground: root.bar.foreground
         enabled: !root.actionBusy

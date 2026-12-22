@@ -17,10 +17,10 @@ without official SoundCloud API credentials.
 - SoundCloud-style waveform progress display with click-to-seek
 - Heart button to like or unlike the current track on your SoundCloud account
 - Home and Feed tabs that load more tracks as you scroll
-- Likes and History tabs for your account, newest first, that load more as you scroll
-- Search tab for tracks, playlists, and artists; open a playlist or artist to see
+- Library tab with your Likes and History, newest first, that load more as you scroll
+- Search (the magnifier) for tracks, playlists, and artists; open a playlist or artist to see
   and play its tracks
-- Mixes tab with your SoundCloud mixes, "More of what you like" related-track
+- Mixes, inside Library: your SoundCloud mixes, "More of what you like" related-track
   lists, artist stations, and recommended playlists; open one to play its tracks
 - Shuffle button plays the current list (Home, Feed, Likes, History, a mix or playlist, or
   track search results) in random order
@@ -132,7 +132,8 @@ The title and buttons only show on horizontal bars.
 - Bar buttons: previous, play/pause, next, and like for the loaded track
 - Unavailable or broken queued tracks are skipped automatically; a connection
   problem stops on the current track instead
-- Library link: opens your SoundCloud Library in the default browser
+- Library remembers whether you last used Likes, History, or Mixes; its "Open on web"
+  link opens your SoundCloud Library in the default browser
 
 ## Troubleshooting
 
@@ -189,7 +190,7 @@ Tracks that SoundCloud only serves as MP3 over HLS cannot be seeked: they resume
 from the beginning, and the waveform cannot jump within them.
 
 - **History** shows what SoundCloud has recorded. In testing, tracks played in this
-  plugin did not appear in SoundCloud's history, so they are missing from the History tab
+  plugin did not appear in SoundCloud's history, so they are missing from the History list
   until you play them elsewhere. Plays on the SoundCloud website or your phone appear as
   usual.
 - Some tracks, mostly ad-supported ones, only offer encrypted streams. The plugin cannot
