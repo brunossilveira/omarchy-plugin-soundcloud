@@ -3,6 +3,7 @@ import Quickshell
 import Quickshell.Io
 import qs.Ui
 import qs.Commons
+import qs.Commons as Commons
 import "SoundCloudModel.js" as SoundCloudModel
 
 BarWidget {
@@ -41,10 +42,12 @@ BarWidget {
   property bool mixesPending: false
   property bool mixesLoaded: false
   property var collectionTracks: []
-  property bool collectionPending: false
+  property int activeCollectionRequestId: 0
+  readonly property bool collectionPending: activeCollectionRequestId > 0
   property real volume: 1
   property string searchQuery: ""
-  property bool searchPending: false
+  property int activeSearchRequestId: 0
+  readonly property bool searchPending: activeSearchRequestId > 0
   property var trackArtworkData: ({})
   property var trackArtworkPending: ({})
   property bool tracksLoading: false
@@ -112,6 +115,7 @@ BarWidget {
     if (launcherProcess.running) return
     backendWanted = true
     launchingBackend = true
+    reconnectAttempt = 0
     socketProbePending = true
     launcherProcess.command = ["/usr/bin/python3", "-I", helperPath, showWindow ? "launch" : "ensure"]
     launcherProcess.running = true
@@ -190,18 +194,14 @@ BarWidget {
     var query = String(text || "").trim()
     if (query === "" || !backendConnected || !running || !loggedIn) return
     searchQuery = query
-    searchPending = true
     if (collectionOpenIn("search")) openedCollection = null
     lastError = ""
-    if (selectedTab === "search") {
-      tracks = []
-      tracksLoading = true
-    }
     var prefix = searchKind === "playlists" ? "search-playlists:"
       : (searchKind === "users" ? "search-users:" : "search:")
-    if (sendCommand(prefix + query, "search") === 0) {
-      searchPending = false
-      tracksLoading = false
+    activeSearchRequestId = sendCommand(prefix + query, "search")
+    if (selectedTab === "search") {
+      tracks = []
+      tracksLoading = searchPending
     }
   }
 
@@ -213,10 +213,9 @@ BarWidget {
   }
 
   function applySearchResult(message) {
-    var kind = String(message.kind || "tracks")
-    if (String(message.query || "") !== searchQuery || kind !== searchKind) return
-    searchPending = false
-    if (kind === "tracks") {
+    if (!SoundCloudModel.isCurrentSelectionResponse(activeSearchRequestId, message.id)) return
+    activeSearchRequestId = 0
+    if (searchKind === "tracks") {
       searchTracks = Array.isArray(message.tracks) ? message.tracks.slice(0, 100) : []
     } else {
       searchTracks = collectionRows(message.collections)
@@ -244,11 +243,11 @@ BarWidget {
     return rows
   }
 
-  function loadMixes() {
+  function loadMixes(command) {
     if (mixesPending || !backendConnected || !running || !loggedIn) return
     mixesPending = true
     if (selectedTab === "mixes" && !collectionOpenIn("mixes")) tracksLoading = true
-    if (sendCommand("mixes", "mixes") === 0) {
+    if (sendCommand(command || "mixes", "mixes") === 0) {
       mixesPending = false
       if (selectedTab === "mixes") tracksLoading = false
     }
@@ -272,19 +271,15 @@ BarWidget {
     if (!row || !row.collection || !(row.id > 0)) return
     openedCollection = { kind: row.kind, id: row.id, title: row.title, tab: selectedTab }
     collectionTracks = []
-    collectionPending = true
     lastError = ""
-    tracksLoading = true
     tracks = collectionTracks
-    if (sendCommand("open:" + row.kind + ":" + row.id, "collection") === 0) {
-      collectionPending = false
-      tracksLoading = false
-    }
+    activeCollectionRequestId = sendCommand("open:" + row.kind + ":" + row.id, "collection")
+    tracksLoading = collectionPending
   }
 
   function closeCollection() {
     openedCollection = null
-    collectionPending = false
+    activeCollectionRequestId = 0
     if (selectedTab === "search") {
       tracks = searchTracks
       tracksLoading = searchPending
@@ -295,9 +290,9 @@ BarWidget {
   }
 
   function applyCollectionResult(message) {
-    if (!openedCollection || Number(message.collectionId) !== openedCollection.id
-        || String(message.kind || "") !== openedCollection.kind) return
-    collectionPending = false
+    if (!openedCollection
+        || !SoundCloudModel.isCurrentSelectionResponse(activeCollectionRequestId, message.id)) return
+    activeCollectionRequestId = 0
     collectionTracks = Array.isArray(message.tracks) ? message.tracks.slice(0, 100) : []
     if (message.ok !== true) lastError = String(message.error || "SoundCloud could not open this")
     if (selectedTab === openedCollection.tab) {
@@ -344,7 +339,7 @@ BarWidget {
       openCollection({ collection: true, kind: openedCollection.kind,
         id: openedCollection.id, title: openedCollection.title })
     } else if (selectedTab === "mixes") {
-      loadMixes()
+      loadMixes("refresh:mixes")
     } else if (searchQuery !== "") {
       runSearch(searchQuery)
     }
@@ -479,6 +474,8 @@ BarWidget {
     if (popupOpen && running && loggedIn && isPageTab(selectedTab)) {
       sendCommand(selectedTab, "action")
       trackReloadTimer.restart()
+    } else if (popupOpen && loggedIn) {
+      selectTab(selectedTab)
     }
   }
 
@@ -489,10 +486,20 @@ BarWidget {
     tracksRequestPending = false
     homeLoadMorePending = false
     feedLoadMorePending = false
-    searchPending = false
+    activeSearchRequestId = 0
     likesPending = false
     mixesPending = false
-    collectionPending = false
+    activeCollectionRequestId = 0
+    // Another daemon does not know these lists, so it could not queue them.
+    likesLoaded = false
+    likesTracks = []
+    mixesLoaded = false
+    mixesRows = []
+    openedCollection = null
+    collectionTracks = []
+    searchQuery = ""
+    searchTracks = []
+    if (!isPageTab(selectedTab)) tracks = []
     trackArtworkPending = ({})
     tracksLoading = false
     trackLoadAttempts = 0
@@ -684,7 +691,10 @@ BarWidget {
     } else if (kind === "like") {
       likeBusy = false
       if (message.ok !== true) lastError = String(message.error || "SoundCloud could not update this like")
-      else if (SoundCloudModel.isCurrentTrack(message.playbackId, root.playbackId)) liked = message.liked === true
+      else {
+        likesLoaded = false
+        if (SoundCloudModel.isCurrentTrack(message.playbackId, root.playbackId)) liked = message.liked === true
+      }
     } else if (kind === "action") {
       actionBusy = false
       if (message.ok !== true) lastError = String(message.error || "SoundCloud action failed")
@@ -728,11 +738,11 @@ BarWidget {
   implicitHeight: barSize
 
   // Now-playing details in the bar itself (horizontal bars only).
-  readonly property bool showNowPlaying: !root.vertical && root.hasTrack
-    && root.setting("showTitle", true) !== false
+  readonly property bool hasBarDetails: !root.vertical && root.hasTrack
+  readonly property bool showNowPlaying: hasBarDetails && root.setting("showTitle", true) !== false
   readonly property bool showBarArt: showNowPlaying && root.artDataUrl !== ""
 
-  readonly property bool showBarControls: showNowPlaying && root.running && root.loggedIn
+  readonly property bool showBarControls: hasBarDetails && root.running && root.loggedIn
     && root.setting("showControls", true) !== false
 
   Row {
@@ -746,7 +756,7 @@ BarWidget {
       visible: !root.showBarArt
       textFormat: Text.PlainText
       text: ""
-      color: SoundCloudModel.barIconColor(root.playing, Color.accent, root.bar.barForeground)
+      color: SoundCloudModel.barIconColor(root.playing, Commons.Color.accent, root.bar.barForeground)
       font.family: root.bar.fontFamily
       font.pixelSize: Style.font.body
     }
@@ -770,7 +780,7 @@ BarWidget {
       id: marquee
       anchors.verticalCenter: parent.verticalCenter
       visible: root.showNowPlaying
-      readonly property real maxWidth: Style.space(Number(root.setting("titleWidth", 170)) || 170)
+      readonly property real maxWidth: Style.space(Math.max(0, Number(root.setting("titleWidth", 170)) || 170))
       readonly property real overflow: Math.max(0, marqueeText.implicitWidth - maxWidth)
       width: visible ? Math.min(marqueeText.implicitWidth, maxWidth) : 0
       height: marqueeText.implicitHeight
@@ -780,7 +790,8 @@ BarWidget {
         id: marqueeText
         textFormat: Text.PlainText
         text: root.label
-        color: root.playing ? root.bar.barForeground : root.dim
+        color: root.bar.barForeground
+        opacity: root.playing ? 1 : 0.6
         font.family: root.bar.fontFamily
         font.pixelSize: Style.font.bodySmall
         onTextChanged: {
@@ -792,7 +803,7 @@ BarWidget {
       // Scroll long titles back and forth, pausing at each end.
       SequentialAnimation {
         id: marqueeAnimation
-        running: marquee.visible && marquee.overflow > 0
+        running: marquee.visible && marquee.overflow > 0 && root.playing && !Style.reduceMotion
         loops: Animation.Infinite
         onRunningChanged: if (!running) marqueeText.x = 0
         PauseAnimation { duration: 2000 }
@@ -823,8 +834,8 @@ BarWidget {
       visible: root.showBarControls
       textFormat: Text.PlainText
       text: "󰒮"
-      color: barPreviousMouse.containsMouse ? Color.accent : root.bar.barForeground
-      opacity: enabled ? 1 : 0.4
+      color: barPreviousMouse.containsMouse ? Commons.Color.accent : root.bar.barForeground
+      opacity: root.actionBusy ? 0.4 : 1
       font.family: root.bar.fontFamily
       font.pixelSize: Style.font.icon
 
@@ -834,7 +845,6 @@ BarWidget {
         anchors.margins: -Style.space(3)
         hoverEnabled: true
         cursorShape: Qt.PointingHandCursor
-        enabled: !root.actionBusy
         onClicked: root.runAction("previous")
       }
     }
@@ -847,8 +857,8 @@ BarWidget {
       visible: root.showBarControls
       textFormat: Text.PlainText
       text: root.playIcon
-      color: barPlayPauseMouse.containsMouse ? Color.accent : root.bar.barForeground
-      opacity: enabled ? 1 : 0.4
+      color: barPlayPauseMouse.containsMouse ? Commons.Color.accent : root.bar.barForeground
+      opacity: root.actionBusy ? 0.4 : 1
       font.family: root.bar.fontFamily
       font.pixelSize: Style.font.icon
 
@@ -858,7 +868,6 @@ BarWidget {
         anchors.margins: -Style.space(3)
         hoverEnabled: true
         cursorShape: Qt.PointingHandCursor
-        enabled: !root.actionBusy
         onClicked: root.runAction("play-pause")
         onWheel: function(wheel) {
           root.setVolume(root.volume + (wheel.angleDelta.y > 0 ? 0.05 : -0.05))
@@ -876,8 +885,8 @@ BarWidget {
       visible: root.showBarControls
       textFormat: Text.PlainText
       text: "󰒭"
-      color: barNextMouse.containsMouse ? Color.accent : root.bar.barForeground
-      opacity: enabled ? 1 : 0.4
+      color: barNextMouse.containsMouse ? Commons.Color.accent : root.bar.barForeground
+      opacity: root.actionBusy ? 0.4 : 1
       font.family: root.bar.fontFamily
       font.pixelSize: Style.font.icon
 
@@ -887,7 +896,6 @@ BarWidget {
         anchors.margins: -Style.space(3)
         hoverEnabled: true
         cursorShape: Qt.PointingHandCursor
-        enabled: !root.actionBusy
         onClicked: root.runAction("next")
       }
     }
@@ -900,7 +908,7 @@ BarWidget {
       visible: root.showBarControls && root.playbackId !== ""
       textFormat: Text.PlainText
       text: "󰋑"
-      color: barLikeMouse.containsMouse ? Color.accent : root.liked ? Color.accent : root.bar.barForeground
+      color: barLikeMouse.containsMouse ? Commons.Color.accent : root.liked ? Commons.Color.accent : root.bar.barForeground
       opacity: root.likeBusy ? 0.5 : 1
       font.family: root.bar.fontFamily
       font.pixelSize: Style.font.icon
@@ -911,7 +919,6 @@ BarWidget {
         anchors.margins: -Style.space(3)
         hoverEnabled: true
         cursorShape: Qt.PointingHandCursor
-        enabled: !root.likeBusy
         onClicked: root.toggleLike()
       }
     }
@@ -961,8 +968,8 @@ BarWidget {
           width: Style.space(68)
           height: Style.space(68)
           radius: Style.spacing.labelGap
-          color: Style.normalFillFor(root.bar.foreground, Color.accent)
-          borderSpec: Border.controlSpec("normal", root.bar.foreground, Color.accent)
+          color: Style.normalFillFor(root.bar.foreground, Commons.Color.accent)
+          borderSpec: Border.controlSpec("normal", root.bar.foreground, Commons.Color.accent)
 
           Image {
             anchors.fill: parent
@@ -1020,7 +1027,7 @@ BarWidget {
           visible: root.running && root.loggedIn && root.playbackId !== ""
           textFormat: Text.PlainText
           text: "󰋑"
-          color: root.liked ? Color.accent : root.bar.foreground
+          color: root.liked ? Commons.Color.accent : root.bar.foreground
           opacity: root.likeBusy ? 0.5 : 1
           font.family: root.bar.fontFamily
           font.pixelSize: Style.font.icon
@@ -1053,7 +1060,7 @@ BarWidget {
           width: Style.space(40)
           height: width
           radius: width / 2
-          color: playPauseMouse.containsMouse ? Qt.lighter(Color.accent, 1.15) : Color.accent
+          color: playPauseMouse.containsMouse ? Qt.lighter(Commons.Color.accent, 1.15) : Commons.Color.accent
           enabled: !root.actionBusy && root.hasTrack
           opacity: enabled ? 1 : 0.4
 
@@ -1104,7 +1111,7 @@ BarWidget {
             : 0
 
           property var levels: root.waveformLevels
-          property color playedColor: Color.accent
+          property color playedColor: Commons.Color.accent
 
           onPlayedRatioChanged: requestPaint()
           onLevelsChanged: requestPaint()
@@ -1281,7 +1288,7 @@ BarWidget {
         width: parent.width
         visible: root.running && root.loggedIn && root.selectedTab === "search"
         foreground: root.bar.foreground
-        accent: Color.accent
+        accent: Commons.Color.accent
         placeholderText: root.searchKind === "playlists" ? "Search SoundCloud playlists"
           : (root.searchKind === "users" ? "Search SoundCloud artists" : "Search SoundCloud tracks")
         maximumLength: 120
@@ -1382,7 +1389,7 @@ BarWidget {
             Rectangle {
               anchors.fill: parent
               radius: Style.spacing.labelGap
-              color: Style.hoverFillFor(root.bar.foreground, Color.accent)
+              color: Style.hoverFillFor(root.bar.foreground, Commons.Color.accent)
               visible: trackMouse.enabled && trackMouse.containsMouse
             }
 
@@ -1393,7 +1400,7 @@ BarWidget {
               width: Style.space(3)
               height: Style.space(40)
               radius: width / 2
-              color: Color.accent
+              color: Commons.Color.accent
               visible: isCurrent
             }
 
@@ -1405,8 +1412,8 @@ BarWidget {
               anchors.leftMargin: Style.space(6)
               anchors.verticalCenter: parent.verticalCenter
               radius: Style.spacing.labelGap
-              color: Style.normalFillFor(root.bar.foreground, Color.accent)
-              borderSpec: Border.controlSpec("normal", root.bar.foreground, Color.accent)
+              color: Style.normalFillFor(root.bar.foreground, Commons.Color.accent)
+              borderSpec: Border.controlSpec("normal", root.bar.foreground, Commons.Color.accent)
 
               Image {
                 anchors.fill: parent
@@ -1442,7 +1449,7 @@ BarWidget {
                 width: parent.width
                 text: track.title || "Untitled"
                 textFormat: Text.PlainText
-                color: isCurrent ? Color.accent : root.bar.foreground
+                color: isCurrent ? Commons.Color.accent : root.bar.foreground
                 font.bold: isCurrent
                 font.family: root.bar.fontFamily
                 font.pixelSize: Style.font.body
@@ -1453,7 +1460,7 @@ BarWidget {
                 width: parent.width
                 text: pendingLabel || (failed ? root.lastError || "Could not play this track" : root.trackDetails(track))
                 textFormat: Text.PlainText
-                color: failed ? root.bar.urgent : (pendingLabel ? Color.accent : root.dim)
+                color: failed ? root.bar.urgent : (pendingLabel ? Commons.Color.accent : root.dim)
                 font.family: root.bar.fontFamily
                 font.pixelSize: Style.font.caption
                 elide: Text.ElideRight
@@ -1516,6 +1523,8 @@ BarWidget {
 
           Text {
             anchors.horizontalCenter: parent.horizontalCenter
+            width: Math.min(implicitWidth, trackList.width)
+            elide: Text.ElideRight
             textFormat: Text.PlainText
             text: root.selectedTab === "likes" ? "No liked tracks yet"
               : (root.selectedTab === "mixes" && !root.collectionOpenIn("mixes") ? "No mixes yet"
@@ -1541,7 +1550,7 @@ BarWidget {
         width: parent.width
         visible: root.running && !root.loggedIn
         textFormat: Text.PlainText
-        text: "A SoundCloud window opens. Sign in there once, then close it. Playback keeps running and you stay signed in."
+        text: "A SoundCloud window opens. Sign in there once, then close it. You stay signed in."
         color: root.dim
         font.family: root.bar.fontFamily
         font.pixelSize: Style.font.caption
@@ -1652,6 +1661,7 @@ BarWidget {
       // Stop saying "Connecting…" once probes have had a fair chance.
       if (root.launchingBackend && root.reconnectAttempt >= 14 && !root.backendConnected) {
         root.launchingBackend = false
+        root.actionBusy = false
         if (!root.lastError) root.lastError = "Could not connect to SoundCloud"
       }
       socketLoader.active = false

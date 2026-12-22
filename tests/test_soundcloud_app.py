@@ -2697,18 +2697,10 @@ eval({json.dumps(app.api_request_capture_script())});
     def test_widget_has_mixes_tab_and_shuffle_button(self):
         source = (PLUGIN_ROOT / "BarWidget.qml").read_text()
         self.assertIn('onClicked: root.selectTab("mixes")', source)
-        self.assertIn('sendCommand("mixes", "mixes")', source)
+        self.assertIn('sendCommand(command || "mixes", "mixes")', source)
         self.assertIn('sendCommand("shuffle:" + listSource(), "action")', source)
         self.assertIn("onClicked: root.shuffleCurrentList()", source)
         self.assertIn('openedCollection.tab', source)
-
-    def test_opened_collection_reply_is_matched_by_collection_id(self):
-        # Replies carry the request number in "id", so the collection travels as collectionId.
-        source = (PLUGIN_ROOT / "BarWidget.qml").read_text()
-        backend = package_source()
-        self.assertIn("Number(message.collectionId) !== openedCollection.id", source)
-        self.assertNotIn("Number(message.id) !== openedCollection.id", source)
-        self.assertIn('{"kind": kind, "collectionId": identifier}', backend)
 
 
 class RelatedAutoplayTest(unittest.TestCase):

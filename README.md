@@ -31,13 +31,12 @@ without official SoundCloud API credentials.
 - Media keys and Omarchy's media controls work through MPRIS
 - The last track, its position, its list, and the volume are remembered across
   restarts; press play to resume where you stopped
-- Opening Home or Feed keeps a track loaded in SoundCloud's web player instead of
-  reloading the page; the refresh button reloads the list on demand
+- Reopening a Home or Feed list that already loaded keeps a track in SoundCloud's web
+  player instead of reloading the page; the refresh button reloads the list on demand
 - Only one player is ever audible: starting SoundCloud's web player pauses the bar's
   player and vice versa, and closing the SoundCloud window pauses the web player
 - Persistent SoundCloud login session
 - Local audio playback through GStreamer
-
 
 ## Layout
 
@@ -108,8 +107,9 @@ omarchy-shell shell toggle brunosilveira.soundcloud
 4. Sign in inside the SoundCloud window.
 5. Close the window after the account page loads.
 
-You only need to sign in once. Closing the window hides it; the playback backend
-keeps running.
+You only need to sign in once. Closing the window hides it and pauses
+SoundCloud's web player; the playback backend and the bar's own player keep
+running. Google, Apple, and Facebook sign-in open in a separate window.
 
 ## Bar settings
 
@@ -128,9 +128,10 @@ The title and buttons only show on horizontal bars.
 - Right-click: next track
 - Mouse wheel: previous/next
 - Popup: artwork, metadata, playback controls, and a seekable waveform
-- Home, Feed, and Search tabs: click a track to play it
+- Popup tabs: click a track to play it, or a playlist, artist, or mix to open it
 - Bar buttons: previous, play/pause, next, and like for the loaded track
-- Unavailable or broken queued tracks are skipped automatically
+- Unavailable or broken queued tracks are skipped automatically; a connection
+  problem stops on the current track instead
 
 ## Troubleshooting
 
@@ -182,6 +183,9 @@ the authenticated web app's private JSON APIs through an isolated WebKit view.
 Selecting a track resolves its stable track ID to a short-lived media URL for the
 local GStreamer player. These private API schemas can change without notice.
 
+Tracks that SoundCloud only serves as MP3 over HLS cannot be seeked: they resume
+from the beginning, and the waveform cannot jump within them.
+
 ## How it works
 
 A hidden, sandboxed WebKitGTK view stays signed in to soundcloud.com. The backend
@@ -200,20 +204,24 @@ widget talks to the backend over a private Unix socket.
 - Selecting a track resolves it to a short-lived stream URL inside the WebKit view.
   The backend then plays it with GStreamer, directly for progressive streams and
   through a bounded segment fetcher for HLS. A track that does not resolve within
-  15 seconds shows an error.
-- Play/pause and seek control GStreamer when it is playing. Otherwise they, and
-  previous/next, control SoundCloud's own web player.
-- On Hyprland the backend sets `WEBKIT_DISABLE_DMABUF_RENDERER=1` to avoid
-  WebKitGTK rendering crashes.
+  15 seconds shows an error; press play to try it again.
+- Play/pause, seek, and previous/next control the bar's player while it has a
+  track. Otherwise they control SoundCloud's own web player.
+- On Hyprland the backend works around WebKitGTK rendering crashes: it sets
+  `__NV_DISABLE_EXPLICIT_SYNC=1` when the NVIDIA kernel module is loaded and
+  `WEBKIT_DISABLE_DMABUF_RENDERER=1` otherwise.
 
 ## Privacy and security
 
 - Network endpoints: the hidden WebKit view loads the `soundcloud.com` web app,
   which makes its own `api-v2.soundcloud.com` calls and loads whatever
   subresources (scripts, images, analytics) SoundCloud's page includes. Top-level
-  navigation is limited to `soundcloud.com` hosts. The Python backend itself
+  navigation is limited to `soundcloud.com` hosts, SoundCloud's captcha provider,
+  and, in sign-in popups only, Google, Apple, and Facebook, whose cookies stay in
+  memory and are never saved. The Python backend itself
   fetches audio only from `*.sndcdn.com` and `*.soundcloud.cloud` and artwork only
-  from `i1.sndcdn.com`, over HTTPS.
+  from `i1.sndcdn.com`, and reads your account's likes from `api-v2.soundcloud.com`,
+  over HTTPS.
 - WebKit uses an ephemeral in-memory profile and cache; it is never given a
   pathname to reopen for session storage.
 - The session survives restarts through a bounded, owner-only cookie jar in
@@ -223,6 +231,8 @@ widget talks to the backend over a private Unix socket.
 - Artwork is downloaded only from SoundCloud's `i1.sndcdn.com` CDN through a
   bounded HTTPS fetcher, validated as PNG or JPEG, and passed to the shell as
   bounded image data.
+- The current track's title, artist, and artwork address are published on
+  your session's D-Bus for media controls.
 - The bar connects to the backend over a mode-0600 Unix socket in the owner-only
   `$XDG_RUNTIME_DIR/omarchy-soundcloud/` directory. The backend checks each
   client's Unix peer credentials. Status is pushed over that connection, so normal
@@ -262,7 +272,8 @@ omarchy plugin validate .
 ```
 
 The Python tests need `node`, which runs the injected page scripts. They do not
-need GTK or a display.
+need a display; the dependency check test needs the GTK, WebKit, and GStreamer
+libraries listed above.
 
 - QML changes take effect after `omarchy-restart-shell`.
 - Python changes take effect after `python3 soundcloud_app.py stop` and relaunching
