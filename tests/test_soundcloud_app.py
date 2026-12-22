@@ -251,6 +251,8 @@ class UriPolicyTest(unittest.TestCase):
         self.assertFalse(app.is_sign_in_provider_uri("https://accounts.google.com.example.org/"))
         self.assertFalse(app.is_sign_in_provider_uri("https://user@accounts.google.com/"))
         self.assertFalse(app.is_sign_in_provider_uri("https://evil.google.com/"))
+        for not_google in ("accounts.google.co.com", "accounts.google.com.de", "accounts.google.xyz"):
+            self.assertFalse(app.is_sign_in_provider_uri(f"https://{not_google}/"), not_google)
 
 
 class GraphicsWorkaroundTest(unittest.TestCase):
