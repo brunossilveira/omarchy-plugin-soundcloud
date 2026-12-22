@@ -459,8 +459,11 @@ def build_application(show_on_start: bool = False):
                     return
                 if selected_track.get("playbackId") != self.playback.metadata.get("playbackId"):
                     return
-                protocol = payload.get("protocol") if payload.get("protocol") in {"hls", "progressive"} else ""
-                mime_type = payload.get("mimeType") if payload.get("mimeType") in {"audio/mpeg", "audio/mp4"} else ""
+                protocol = payload.get("protocol")
+                mime_type = payload.get("mimeType")
+                if protocol not in {"hls", "progressive"} or mime_type not in DECODERS:
+                    self.playback.stop("SoundCloud offered no format this player supports", track_unavailable=True)
+                    return
                 started = self.playback.play(
                     stream_uri,
                     {**selected_track, "waveform": validate_waveform(payload.get("waveform"))},

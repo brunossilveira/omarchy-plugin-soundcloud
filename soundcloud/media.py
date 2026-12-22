@@ -395,8 +395,8 @@ class GstPlayback:
         self,
         uri: str,
         metadata: dict[str, object],
-        protocol: str = "",
-        mime_type: str = "",
+        protocol: str,
+        mime_type: str,
     ) -> bool:
         self.metadata = dict(metadata)
         self.error = ""
@@ -408,10 +408,9 @@ class GstPlayback:
         # A fixed chain per format: GStreamer's own HLS player and playbin follow
         # redirects and playlist links to any host.
         source_element = HLS_SOURCE if protocol == "hls" else PROGRESSIVE_SOURCE
-        decoder = MP4_DECODER if mime_type == "audio/mp4" else MP3_DECODER
         try:
             pipeline = self.Gst.parse_launch(
-                f"{source_element} ! {decoder} ! audioconvert ! audioresample ! "
+                f"{source_element} ! {DECODERS[mime_type]} ! audioconvert ! audioresample ! "
                 f"volume name=volume volume={self.volume!r} ! autoaudiosink"
             )
         except Exception:

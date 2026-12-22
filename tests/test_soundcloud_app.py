@@ -1051,6 +1051,26 @@ eval({json.dumps(script)});
         self.assertEqual(result["playback"][0]["requestId"], 7)
         self.assertNotIn("token=private", json.dumps(result))
 
+    def test_detailed_format_labels_select_a_stream_the_player_can_decode(self):
+        app = load_module()
+        script = app.api_request_capture_script()
+        harness = f"""
+const playback=[]; const calls=[];
+global.location={{href:'https://soundcloud.com/feed',hostname:'soundcloud.com',pathname:'/feed'}};global.document={{querySelector(){{return null;}}}};global.window=global;
+window.webkit={{messageHandlers:{{omarchyTracks:{{postMessage(){{}}}},omarchyPlayback:{{postMessage(v){{playback.push(JSON.parse(v));}}}}}}}};
+const resp=(v)=>{{const b=new TextEncoder().encode(JSON.stringify(v));return {{ok:true,headers:new Headers(),clone(){{return resp(v);}},body:{{getReader(){{let s=false;return {{async read(){{if(s)return {{done:true}};s=true;return {{done:false,value:b}};}},async cancel(){{}}}};}}}}}};}};
+window.fetch=async(input)=>{{const u=typeof input==='string'?input:input.url;calls.push(u);if(u.includes('/tracks?'))return resp([{{kind:'track',id:9,title:'Cached',duration:1,permalink_url:'https://soundcloud.com/a/cached',media:{{transcodings:[{{url:'https://api-v2.soundcloud.com/media/opus',format:{{protocol:'hls',mime_type:'audio/ogg; codecs="opus"'}}}},{{url:'https://api-v2.soundcloud.com/media/aac',format:{{protocol:'hls',mime_type:'audio/mp4; codecs="mp4a.40.2"'}}}}]}}}}]);if(u.includes('/media/'))return resp({{url:'https://cf-media.sndcdn.com/cached.mp3?token=private'}});return resp({{collection:[],next_href:null}});}};
+global.XMLHttpRequest=function(){{}};XMLHttpRequest.prototype.open=function(){{}};XMLHttpRequest.prototype.setRequestHeader=function(){{}};XMLHttpRequest.prototype.send=function(){{}};XMLHttpRequest.prototype.addEventListener=function(){{}};
+eval({json.dumps(script)});
+(async()=>{{const accepted=window.__omarchyPlayApiTrack('soundcloud:tracks:9',7);await new Promise(r=>setTimeout(r,20));await window.fetch('https://api-v2.soundcloud.com/stream?client_id=test');for(let i=0;i<12;i++)await new Promise(setImmediate);process.stdout.write(JSON.stringify({{accepted,calls,playback:playback.map(({{streamUrl,...x}})=>x)}}));}})();
+"""
+        result = json.loads(subprocess.run(
+            ["node", "-e", harness], check=True, capture_output=True, text=True
+        ).stdout)
+        self.assertTrue(any("/media/aac" in call for call in result["calls"]))
+        self.assertEqual(
+            (result["playback"][0]["protocol"], result["playback"][0]["mimeType"]), ("hls", "audio/mp4"))
+
     def test_gst_selection_uses_a_fresh_pipeline_and_ignores_retired_bus_messages(self):
         app = load_module()
         class Bus:
@@ -1078,10 +1098,10 @@ eval({json.dumps(script)});
         self.assertFalse(player.hls_slots.acquire(blocking=False))
         player.hls_slots.release()
         player.hls_slots.release()
-        player.begin({"title":"A"}); self.assertTrue(player.play("https://x", {"title":"A"}))
+        player.begin({"title":"A"}); self.assertTrue(player.play("https://x", {"title":"A"}, "progressive", "audio/mpeg"))
         first = player.current
         player.begin({"title":"B"}); self.assertTrue(first.bus.disconnected)
-        self.assertTrue(player.play("https://y", {"title":"B"}))
+        self.assertTrue(player.play("https://y", {"title":"B"}, "progressive", "audio/mpeg"))
         second = player.current
         self.assertIsNot(first, second)
         message = type("Message", (), {"type": Gst.MessageType.ERROR, "src": first})()
@@ -1119,8 +1139,8 @@ eval({json.dumps(script)});
             def parse_launch(_description):
                 pipeline = Pipeline(); made.append(pipeline); return pipeline
 
-        for protocol, mime_type in (("", ""), ("hls", "audio/mpeg")):
-            with self.subTest(protocol=protocol or "progressive"):
+        for protocol, mime_type in (("progressive", "audio/mpeg"), ("hls", "audio/mpeg")):
+            with self.subTest(protocol=protocol):
                 player = app.GstPlayback(Gst, lambda: None)
                 self.assertFalse(player.play(
                     "https://example.invalid/audio", {"title": "Track"}, protocol, mime_type
@@ -3627,6 +3647,12 @@ class ApplicationTest(unittest.TestCase):
                            protocol="progressive", mimeType="audio/mpeg", track=self.track(1))
         self.page_starts_playing()
         self.assertEqual(self.last_pipeline_state(), self.gst.State.PAUSED)
+
+    def test_a_format_the_player_cannot_decode_is_an_error_not_endless_buffering(self):
+        self.play_from_likes(1)
+        self.resolve_track(ok=True, streamUrl="https://cf-hls-media.sndcdn.com/a.m3u8",
+                           protocol="hls", mimeType="audio/ogg", track=self.track(1))
+        self.assertEqual(self.app.playback.state, "error")
 
     def test_previous_restarts_a_stream_that_cannot_seek(self):
         self.play_from_likes(2, number=2)

@@ -43,8 +43,10 @@ MAX_HLS_PLAYLIST_BYTES = 4 * 1024 * 1024
 # min-percent makes appsrc ask for the next segment while the last one still plays.
 HLS_SOURCE = "appsrc name=source format=time stream-type=seekable min-percent=50"
 PROGRESSIVE_SOURCE = "souphttpsrc name=source automatic-redirect=false"
-MP3_DECODER = "mpegaudioparse ! mpg123audiodec"
-MP4_DECODER = "qtdemux ! aacparse ! avdec_aac"
+DECODERS = {
+    "audio/mpeg": "mpegaudioparse ! mpg123audiodec",
+    "audio/mp4": "qtdemux ! aacparse ! avdec_aac",
+}
 ARTWORK_HOSTS = {"i1.sndcdn.com"}
 MAX_WAVEFORM_BARS = 200
 # SoundCloud's bot protection (DataDome) shows its captcha in an iframe from here.

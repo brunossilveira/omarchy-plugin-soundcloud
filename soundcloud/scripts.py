@@ -130,13 +130,16 @@ def api_request_capture_script(message_key: str = "") -> str:
             tracks.push(track);
             const transcodings = value.media && Array.isArray(value.media.transcodings)
               ? value.media.transcodings : [];
+            // Labels can carry codec details: audio/mp4; codecs="mp4a.40.2".
+            const audioType = (item) => String(item.format.mime_type || '').split(';')[0].trim().toLowerCase();
             const playable = transcodings
               .filter((item) => item && item.format && typeof item.url === 'string'
                 && item.url.length <= 4096
-                && ['hls', 'progressive'].includes(item.format.protocol))
+                && ['hls', 'progressive'].includes(item.format.protocol)
+                && ['audio/mpeg', 'audio/mp4'].includes(audioType(item)))
               .sort((left, right) => {
                 const score = (item) => item.format.protocol === 'progressive' ? 0
-                  : item.format.mime_type === 'audio/mpeg' ? 1 : 2;
+                  : audioType(item) === 'audio/mpeg' ? 1 : 2;
                 return score(left) - score(right);
               })[0];
             if (context && context.headers instanceof Headers) {
@@ -169,7 +172,7 @@ def api_request_capture_script(message_key: str = "") -> str:
                     headers: new Headers(context.headers),
                     credentials: context.credentials,
                     protocol: playable ? playable.format.protocol : '',
-                    mimeType: playable ? playable.format.mime_type : '',
+                    mimeType: playable ? audioType(playable) : '',
                     streams: !playable,
                     waveformUrl: String(value.waveform_url || '').slice(0, 2048),
                     track
