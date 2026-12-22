@@ -25,6 +25,10 @@ def track_source_from_command(command: str) -> str | None:
         "tracks:feed": "feed",
     }.get(command)
 
+def api_list_source_from_command(command: str, prefix: str) -> str | None:
+    source = command.removeprefix(prefix) if command.startswith(prefix) else None
+    return source if source in API_TRACK_LISTS else None
+
 def load_more_source_from_command(command: str) -> str | None:
     return {
         "load-more:home": "home",
@@ -71,6 +75,18 @@ def merge_track_pages(
         if isinstance(url, str) and url:
             merged[url] = track
     return list(merged.values())[:max(0, limit)]
+
+def remember_playback_tracks(
+    remembered: dict[str, dict[str, object]], tracks: list[dict[str, object]]
+) -> None:
+    """Make tracks playable by ID, keeping enough of them for every list to be full."""
+    for track in tracks:
+        playback_id = track.get("playbackId")
+        if is_playback_id(playback_id):
+            remembered.pop(playback_id, None)
+            remembered[playback_id] = track
+    while len(remembered) > MAX_LISTED_TRACKS:
+        remembered.pop(next(iter(remembered)))
 
 def search_from_command(command: str) -> tuple[str, str] | None:
     """Return (kind, query) for search:, search-playlists:, and search-users:."""

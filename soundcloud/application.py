@@ -182,6 +182,13 @@ def build_application(show_on_start: bool = False):
                 self._write_like_in_page,
             )
             self.track_cache = track_cache
+            self.account_lists = AccountTrackLists(
+                self.track_likes.load_token,
+                self.track_likes.tracks_page,
+                self.track_cache,
+                self._account_list_loaded,
+                GLib.idle_add,
+            )
             self.playback_tracks = {
                 track["playbackId"]: track
                 for tracks in track_cache.values()
@@ -198,7 +205,7 @@ def build_application(show_on_start: bool = False):
             self.page_media_present = False
             # The player that controls act on; it stays current while paused.
             self.current_player = "page"
-            # Likes, search, and opened playlist/artist lists (Home/Feed live in track_cache).
+            # Search results and the opened playlist, artist, or mix.
             self.lists: dict[str, list[dict[str, object]]] = {}
             # Newest request per list, so a slow older reply cannot replace it.
             self.list_requests: dict[str, int] = {}
@@ -362,12 +369,7 @@ def build_application(show_on_start: bool = False):
                 incoming_tracks = page.get("tracks")
                 if not isinstance(incoming_tracks, list):
                     return
-                for track in incoming_tracks:
-                    playback_id = track.get("playbackId")
-                    if is_playback_id(playback_id):
-                        self.playback_tracks[playback_id] = track
-                while len(self.playback_tracks) > MAX_TRACKS * 2:
-                    self.playback_tracks.pop(next(iter(self.playback_tracks)))
+                remember_playback_tracks(self.playback_tracks, incoming_tracks)
                 existing_tracks = self.track_cache.get(source, [])
                 reset = payload.get("reset") is True
                 merged_tracks = merge_track_pages(
@@ -409,9 +411,7 @@ def build_application(show_on_start: bool = False):
             )
             if result["tracks"]:
                 self.track_cache[source] = merged_tracks
-                if not self.track_cache_save_pending:
-                    self.track_cache_save_pending = True
-                    GLib.idle_add(self._save_track_cache)
+                self._schedule_track_cache_save()
 
         def _playback_message_received(self, _manager, message):
             try:
@@ -481,6 +481,27 @@ def build_application(show_on_start: bool = False):
                 pass
             return False
 
+        def _schedule_track_cache_save(self):
+            if not self.track_cache_save_pending:
+                self.track_cache_save_pending = True
+                GLib.idle_add(self._save_track_cache)
+
+        def _account_list_loaded(self, source, tracks, reset, has_more, added_count, error):
+            remember_playback_tracks(self.playback_tracks, tracks)
+            self.status_subscribers.publish_message(
+                {
+                    "type": "tracks",
+                    "source": source,
+                    "reset": reset,
+                    "hasMore": has_more,
+                    "addedCount": added_count,
+                    **({"error": error} if error else {}),
+                    **self._secure_tracks({"tracks": tracks}),
+                }
+            )
+            if not error:
+                self._schedule_track_cache_save()
+
         def _publish_cached_tracks(self, source):
             cached = self.track_cache.get(source)
             if not cached:
@@ -544,7 +565,7 @@ def build_application(show_on_start: bool = False):
             GLib.idle_add(self._handle_command_safely, command, _NullConnection(), None)
 
         def _list_tracks(self, source):
-            if source in {"home", "feed"}:
+            if source in TRACK_SOURCES:
                 return self.track_cache.get(source, [])
             return self.lists.get(source, [])
 
@@ -564,7 +585,7 @@ def build_application(show_on_start: bool = False):
             return True
 
         def _queue_for_unsourced_play(self, playback_id):
-            for source in ("search", "collection", "likes", "home", "feed"):
+            for source in ("search", "collection", *API_TRACK_LISTS, "home", "feed"):
                 if self._set_queue(source, playback_id):
                     return
             self.queue, self.queue_index, self.queue_source = [], -1, ""
@@ -874,7 +895,7 @@ def build_application(show_on_start: bool = False):
                 token = hashlib.sha256(remote_art.encode("utf-8")).hexdigest()[:24]
                 self.track_artwork_urls[token] = remote_art
                 self.track_artwork_urls.move_to_end(token)
-                while len(self.track_artwork_urls) > 200:
+                while len(self.track_artwork_urls) > MAX_LISTED_TRACKS:
                     self.track_artwork_urls.popitem(last=False)
                 track["artworkId"] = token
             return result
@@ -941,6 +962,15 @@ def build_application(show_on_start: bool = False):
                 self.disconnect_generation += 1
                 self._respond(connection, request_id, {"ok": True, "running": True})
                 GLib.idle_add(self._publish_status_once)
+            elif (source := api_list_source_from_command(command, "tracks:")) is not None:
+                self._respond_account_list(source, False, connection, request_id)
+            elif (source := api_list_source_from_command(command, "refresh:")) is not None:
+                self._respond_account_list(source, True, connection, request_id)
+            elif (source := api_list_source_from_command(command, "load-more:")) is not None:
+                started, has_more = self.account_lists.load_more(source)
+                self._respond(connection, request_id, {
+                    "ok": True, "running": True, "started": started, "hasMore": has_more,
+                })
             elif (source := load_more_source_from_command(command)) is not None:
                 def load_more_finished(payload):
                     valid = isinstance(payload, dict)
@@ -1147,8 +1177,6 @@ def build_application(show_on_start: bool = False):
                     },
                     "collection", connection, request_id, {"kind": kind, "collectionId": identifier},
                 )
-            elif command == "likes":
-                self._page_list(LIKED_TRACKS_FUNCTION, {}, "likes", connection, request_id, {})
             elif command == "mixes":
                 self._load_mixes(connection, request_id, MIXES_ATTEMPTS)
             elif command == "refresh:mixes":
@@ -1240,6 +1268,7 @@ def build_application(show_on_start: bool = False):
                 def update_like():
                     try:
                         self.track_likes.set_liked(int(playback_id.rpartition(":")[2]), liked)
+                        GLib.idle_add(self.account_lists.mark_outdated, "likes")
                         payload = {"ok": True, "running": True, "playbackId": playback_id, "liked": liked}
                     except BotCheckRequired:
                         GLib.idle_add(self.show_login)
@@ -1276,6 +1305,14 @@ def build_application(show_on_start: bool = False):
                 self._respond(connection, request_id, {"ok": False, "error": "unknown command"})
             return False
 
+        def _respond_account_list(self, source, force, connection, request_id):
+            tracks, pending = self.account_lists.open(source, force)
+            self._respond(connection, request_id, {
+                "ok": True, "running": True,
+                **self._secure_tracks({"tracks": tracks}),
+                **({"pending": True} if pending else {}),
+            })
+
         def _secure_collections(self, collections):
             for item in collections:
                 remote_art = normalize_list_artwork_url(item.pop("artUrl"))
@@ -1284,7 +1321,7 @@ def build_application(show_on_start: bool = False):
                     token = hashlib.sha256(remote_art.encode("utf-8")).hexdigest()[:24]
                     self.track_artwork_urls[token] = remote_art
                     self.track_artwork_urls.move_to_end(token)
-                    while len(self.track_artwork_urls) > 200:
+                    while len(self.track_artwork_urls) > MAX_LISTED_TRACKS:
                         self.track_artwork_urls.popitem(last=False)
                     item["artworkId"] = token
             return collections
@@ -1321,7 +1358,7 @@ def build_application(show_on_start: bool = False):
             self._page_list(MIXES_FUNCTION, {}, "", connection, request_id, {}, not_ready)
 
         def _page_list(self, function, arguments, list_name, connection, request_id, echo, not_ready=None):
-            """Run a page list function (search, likes, playlist, artist) and answer with its rows."""
+            """Run a page list function (search, playlist, artist) and answer with its rows."""
             list_request = self.list_requests.get(list_name, 0) + 1
             self.list_requests[list_name] = list_request
 
@@ -1366,12 +1403,7 @@ def build_application(show_on_start: bool = False):
                 if validated is None:
                     failed("SoundCloud returned invalid results")
                     return
-                for track in validated["tracks"]:
-                    playback_id = track.get("playbackId")
-                    if is_playback_id(playback_id):
-                        self.playback_tracks[playback_id] = track
-                while len(self.playback_tracks) > MAX_TRACKS * 4:
-                    self.playback_tracks.pop(next(iter(self.playback_tracks)))
+                remember_playback_tracks(self.playback_tracks, validated["tracks"])
                 if list_name and not error and list_request == self.list_requests[list_name]:
                     self.lists[list_name] = validated["tracks"]
                 result = self._secure_tracks(validated) or {"tracks": []}

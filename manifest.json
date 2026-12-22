@@ -14,7 +14,7 @@
   },
   "barWidget": {
     "displayName": "SoundCloud",
-    "description": "Now playing, Home, Feed, and playback controls",
+    "description": "Now playing, Home, Feed, Likes, History, and playback controls",
     "category": "Media",
     "allowMultiple": false,
     "defaultSection": "right"

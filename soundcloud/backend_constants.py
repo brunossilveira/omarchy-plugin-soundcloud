@@ -10,6 +10,15 @@ MAX_TITLE_BYTES = 512
 MAX_ARTIST_BYTES = 256
 MAX_URL_BYTES = 2048
 MAX_TRACKS = 100
+API_LIST_REFRESH_SECONDS = 60.0
+# Track lists read straight from the account API, with each list's first-page path.
+API_TRACK_LISTS = {
+    "likes": "/users/{user_id}/track_likes",
+    "history": "/me/play-history/tracks",
+}
+TRACK_SOURCES = ("home", "feed", *API_TRACK_LISTS)
+QUEUE_SOURCES = (*TRACK_SOURCES, "search", "collection")
+MAX_LISTED_TRACKS = MAX_TRACKS * len(QUEUE_SOURCES)
 MAX_PLAY_COUNT = 10**12
 MAX_TRACK_DURATION_MS = 7 * 24 * 60 * 60 * 1000
 MAX_ARTWORK_BYTES = 131072
@@ -88,17 +97,10 @@ if (typeof window.__omarchyMixes !== 'function') {PAGE_FUNCTION_MISSING}
 return await window.__omarchyMixes();
 """
 
-LIKED_TRACKS_FUNCTION = f"""
-if (typeof window.__omarchyLikes !== 'function') {PAGE_FUNCTION_MISSING}
-return await window.__omarchyLikes();
-"""
-
 # The widget allows 120 characters of up to 4 bytes each.
 MAX_SEARCH_QUERY_BYTES = 480
 
 SEARCH_KINDS = {"search": "tracks", "search-playlists": "playlists", "search-users": "users"}
-
-QUEUE_SOURCES = ("home", "feed", "likes", "search", "collection")
 
 MAX_QUEUE = 100
 

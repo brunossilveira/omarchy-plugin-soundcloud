@@ -5,6 +5,7 @@ import concurrent.futures
 import json
 import threading
 import time
+from http.client import HTTPException
 from typing import cast
 from urllib.parse import urljoin, urlparse
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -200,8 +201,11 @@ def soundcloud_api_request(method: str, path: str, token: str, maximum: int = 25
             "User-Agent": "Mozilla/5.0",
         },
     )
-    with _api_opener.open(request, timeout=10.0) as response:
-        data = response.read(maximum + 1)
+    try:
+        with _api_opener.open(request, timeout=10.0) as response:
+            data = response.read(maximum + 1)
+    except HTTPException as error:
+        raise OSError("SoundCloud API response was cut short") from error
     if len(data) > maximum:
         raise ValueError("API response too large")
     return json.loads(data) if data.strip() else None

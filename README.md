@@ -17,12 +17,12 @@ without official SoundCloud API credentials.
 - SoundCloud-style waveform progress display with click-to-seek
 - Heart button to like or unlike the current track on your SoundCloud account
 - Home and Feed tabs that load more tracks as you scroll
-- Likes tab with your liked tracks
+- Likes and History tabs for your account, newest first, that load more as you scroll
 - Search tab for tracks, playlists, and artists; open a playlist or artist to see
   and play its tracks
 - Mixes tab with your SoundCloud mixes, "More of what you like" related-track
   lists, artist stations, and recommended playlists; open one to play its tracks
-- Shuffle button plays the current list (Home, Feed, Likes, a mix or playlist, or
+- Shuffle button plays the current list (Home, Feed, Likes, History, a mix or playlist, or
   track search results) in random order
 - Next/previous walk the list a track was played from, and the next track starts
   when one ends; previous restarts the track after its first 3 seconds
@@ -132,6 +132,7 @@ The title and buttons only show on horizontal bars.
 - Bar buttons: previous, play/pause, next, and like for the loaded track
 - Unavailable or broken queued tracks are skipped automatically; a connection
   problem stops on the current track instead
+- Library link: opens your SoundCloud Library in the default browser
 
 ## Troubleshooting
 
@@ -161,7 +162,8 @@ and removes its runtime socket. These owner-only files in
 not require another sign-in:
 
 - `cookies.json`: the SoundCloud session cookies
-- `tracks.json`: the cached Home and Feed track lists (titles, artists, links)
+- `tracks.json`: the cached Home, Feed, Likes, and History track lists (titles, artists,
+  links)
 - `player.json`: the volume, last track, its position, and its list
 
 The runtime directory `$XDG_RUNTIME_DIR/omarchy-soundcloud/` (lock file and the
@@ -186,6 +188,13 @@ local GStreamer player. These private API schemas can change without notice.
 Tracks that SoundCloud only serves as MP3 over HLS cannot be seeked: they resume
 from the beginning, and the waveform cannot jump within them.
 
+- **History** shows what SoundCloud has recorded. In testing, tracks played in this
+  plugin did not appear in SoundCloud's history, so they are missing from the History tab
+  until you play them elsewhere. Plays on the SoundCloud website or your phone appear as
+  usual.
+- Some tracks, mostly ad-supported ones, only offer encrypted streams. The plugin cannot
+  play those, so selecting one shows an error.
+
 ## How it works
 
 A hidden, sandboxed WebKitGTK view stays signed in to soundcloud.com. The backend
@@ -198,6 +207,12 @@ widget talks to the backend over a private Unix socket.
   survives shell restarts.
 - The backend stops when the plugin is removed, or 10 seconds after the bar widget
   disconnects.
+- Likes and History are read by the backend straight from SoundCloud's account API
+  (`/users/{id}/track_likes` and `/me/play-history/tracks`) with the session token, a
+  page at a time (24), and cached like the other lists. Opening a list again refreshes it
+  when it is older than a minute, and Likes after you use the heart. The refresh button
+  reloads it at once. Opening them never reloads the hidden page, so SoundCloud's web
+  player keeps its track.
 - Home and Feed are built from the SoundCloud page's own API responses and
   paginated through SoundCloud's API cursors. Each list keeps at most 100 tracks
   and is cached so the popup has content right after a restart.
@@ -220,14 +235,16 @@ widget talks to the backend over a private Unix socket.
   and, in sign-in popups only, Google, Apple, and Facebook, whose cookies stay in
   memory and are never saved. The Python backend itself
   fetches audio only from `*.sndcdn.com` and `*.soundcloud.cloud` and artwork only
-  from `i1.sndcdn.com`, and reads your account's likes from `api-v2.soundcloud.com`,
-  over HTTPS.
+  from `i1.sndcdn.com`, and reads your likes and play history from
+  `api-v2.soundcloud.com`, over HTTPS.
 - WebKit uses an ephemeral in-memory profile and cache; it is never given a
   pathname to reopen for session storage.
 - The session survives restarts through a bounded, owner-only cookie jar in
   `~/.local/share/omarchy-soundcloud/`. The account password is never stored.
 - SoundCloud's request authorization headers stay inside the WebKit view. They
-  are never passed to the backend, logged, or written to disk.
+  are never passed to the backend, logged, or written to disk. For likes and play
+  history the backend uses the session token from the cookie jar, and sends it only to
+  `api-v2.soundcloud.com`.
 - Artwork is downloaded only from SoundCloud's `i1.sndcdn.com` CDN through a
   bounded HTTPS fetcher, validated as PNG or JPEG, and passed to the shell as
   bounded image data.

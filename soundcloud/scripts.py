@@ -758,10 +758,10 @@ def api_request_capture_script(message_key: str = "") -> str:
         return tracks.slice(0, 50);
       };
       // Follow SoundCloud's next_href (same api-v2 path only) until 50 tracks.
-      const pagedTracks = async (pathname, params, limit = 50) => {
+      const pagedTracks = async (pathname, params) => {
         let { payload, context } = await apiGet(pathname, params);
         let tracks = normaliseEach(payload, context);
-        for (let page = 1; page < 8 && tracks.length < limit; page++) {
+        for (let page = 1; page < 8 && tracks.length < 50; page++) {
           const next = validNextUrl(payload, pathname);
           if (!next) break;
           const url = new URL(next);
@@ -771,7 +771,7 @@ def api_request_capture_script(message_key: str = "") -> str:
           const known = new Set(tracks.map((track) => track.url));
           tracks = tracks.concat(normaliseEach(payload, context).filter((track) => !known.has(track.url)));
         }
-        return tracks.slice(0, limit);
+        return tracks.slice(0, 50);
       };
       // Track stubs ({id}) to full tracks, kept in the given order.
       const tracksForIds = async (ids, known = []) => {
@@ -910,16 +910,6 @@ def api_request_capture_script(message_key: str = "") -> str:
         try {
           const { payload, context } = await apiGet('/tracks/' + id + '/related', { limit: 20 });
           return JSON.stringify({ tracks: normaliseEach(payload, context).slice(0, 20) });
-        } catch (error) {
-          return JSON.stringify({ tracks: [], error: failure(error) });
-        }
-      };
-      window.__omarchyLikes = async function() {
-        try {
-          const me = await apiGet('/me', {});
-          const userId = positiveId(me.payload && me.payload.id);
-          if (!userId) throw new Error('SoundCloud did not return your account');
-          return JSON.stringify({ tracks: await pagedTracks('/users/' + userId + '/track_likes', { limit: 50 }, 100) });
         } catch (error) {
           return JSON.stringify({ tracks: [], error: failure(error) });
         }

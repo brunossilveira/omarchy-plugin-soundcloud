@@ -35,8 +35,7 @@ BarWidget {
   property var searchTracks: []
   property string searchKind: "tracks"
   property var likesTracks: []
-  property bool likesPending: false
-  property bool likesLoaded: false
+  property var historyTracks: []
   property var openedCollection: null
   property var mixesRows: []
   property bool mixesPending: false
@@ -53,12 +52,17 @@ BarWidget {
   property bool tracksLoading: false
   property bool homeLoadMorePending: false
   property bool feedLoadMorePending: false
-  readonly property bool loadMorePending: selectedTab === "home"
-    ? homeLoadMorePending : (selectedTab === "feed" ? feedLoadMorePending : false)
+  property bool likesLoadMorePending: false
+  property bool historyLoadMorePending: false
+  readonly property bool loadMorePending: isPagedTab(selectedTab) && loadMorePendingFor(selectedTab)
   property bool homeHasMore: true
   property bool feedHasMore: true
+  property bool likesHasMore: true
+  property bool historyHasMore: true
   property int homeLoadMoreAtCount: 0
   property int feedLoadMoreAtCount: 0
+  property int likesLoadMoreAtCount: 0
+  property int historyLoadMoreAtCount: 0
   property int trackLoadAttempts: 0
   property bool tracksRequestPending: false
   property int nextRequestId: 1
@@ -96,6 +100,7 @@ BarWidget {
     if (selectedTab === "search") focusSearchField()
     if (!backendConnected) startBackend(false)
     else if (tracks.length === 0) selectTab(selectedTab)
+    else if (isAccountTab(selectedTab)) refreshTracks()
   }
 
   function close() { popupOpen = false }
@@ -123,6 +128,45 @@ BarWidget {
 
   function isPageTab(tab) { return tab === "home" || tab === "feed" }
 
+  function isAccountTab(tab) { return tab === "likes" || tab === "history" }
+
+  // Lists that load more as you scroll.
+  function isPagedTab(tab) { return isPageTab(tab) || isAccountTab(tab) }
+
+  function tracksFor(tab) {
+    return tab === "home" ? homeTracks : (tab === "likes" ? likesTracks
+      : (tab === "history" ? historyTracks : feedTracks))
+  }
+
+  function loadMorePendingFor(tab) {
+    return tab === "home" ? homeLoadMorePending : (tab === "likes" ? likesLoadMorePending
+      : (tab === "history" ? historyLoadMorePending : feedLoadMorePending))
+  }
+
+  function loadMoreAtCountFor(tab) {
+    return tab === "home" ? homeLoadMoreAtCount : (tab === "likes" ? likesLoadMoreAtCount
+      : (tab === "history" ? historyLoadMoreAtCount : feedLoadMoreAtCount))
+  }
+
+  function hasMoreFor(tab) {
+    return tab === "home" ? homeHasMore : (tab === "likes" ? likesHasMore
+      : (tab === "history" ? historyHasMore : feedHasMore))
+  }
+
+  function setLoadMoreAtCount(tab, count) {
+    if (tab === "home") homeLoadMoreAtCount = count
+    else if (tab === "feed") feedLoadMoreAtCount = count
+    else if (tab === "likes") likesLoadMoreAtCount = count
+    else if (tab === "history") historyLoadMoreAtCount = count
+  }
+
+  function setHasMore(tab, hasMore) {
+    if (tab === "home") homeHasMore = hasMore
+    else if (tab === "feed") feedHasMore = hasMore
+    else if (tab === "likes") likesHasMore = hasMore
+    else if (tab === "history") historyHasMore = hasMore
+  }
+
   // The list a played track belongs to; the backend queues it for next/previous.
   function listSource() {
     if (collectionOpenIn(selectedTab)) return "collection"
@@ -134,7 +178,7 @@ BarWidget {
 
   // Track lists (not playlist/artist/mix rows) can be shuffled.
   readonly property bool canShuffle: tracks.length > 1 && !tracks[0].collection
-    && (isPageTab(selectedTab) || selectedTab === "likes" || collectionOpenIn(selectedTab)
+    && (isPagedTab(selectedTab) || collectionOpenIn(selectedTab)
       || (selectedTab === "search" && searchKind === "tracks"))
 
   function shuffleCurrentList() {
@@ -145,7 +189,7 @@ BarWidget {
   }
 
   function refreshTracks() {
-    if (!isPageTab(selectedTab)) return
+    if (!isPagedTab(selectedTab)) return
     if (!popupOpen || tracksRequestPending || !backendConnected || !running || !loggedIn) return
     tracksLoading = true
     trackLoadAttempts += 1
@@ -167,18 +211,12 @@ BarWidget {
       if (!mixesLoaded && !mixesPending) loadMixes()
       return
     }
-    if (tab === "likes") {
-      selectedTab = tab
-      tracks = likesTracks
-      tracksLoading = likesPending || !likesLoaded
-      if (!likesLoaded && !likesPending) loadLikes()
-      return
-    }
     selectedTab = tab
-    tracks = tab === "home" ? homeTracks : feedTracks
+    tracks = tracksFor(tab)
     tracksLoading = true
     trackLoadAttempts = 0
-    runAction(tab)
+    lastError = ""
+    if (isPageTab(tab)) runAction(tab)
     refreshTracks()
   }
 
@@ -302,30 +340,6 @@ BarWidget {
     }
   }
 
-  function loadLikes() {
-    if (likesPending || !backendConnected || !running || !loggedIn) return
-    likesPending = true
-    if (selectedTab === "likes") tracksLoading = true
-    if (sendCommand("likes", "likes") === 0) {
-      likesPending = false
-      if (selectedTab === "likes") tracksLoading = false
-    }
-  }
-
-  function applyLikesResult(message) {
-    likesPending = false
-    if (message.ok === true) {
-      likesLoaded = true
-      likesTracks = Array.isArray(message.tracks) ? message.tracks.slice(0, 100) : []
-    } else {
-      lastError = String(message.error || "SoundCloud could not load your likes")
-    }
-    if (selectedTab === "likes") {
-      tracks = likesTracks
-      tracksLoading = false
-    }
-  }
-
   function refreshCurrentList() {
     lastError = ""
     if (isPageTab(selectedTab)) {
@@ -333,8 +347,8 @@ BarWidget {
       trackLoadAttempts = 0
       sendCommand("refresh:" + selectedTab, "refresh")
       trackReloadTimer.restart()
-    } else if (selectedTab === "likes") {
-      loadLikes()
+    } else if (isAccountTab(selectedTab)) {
+      tracksRequestPending = sendCommand("refresh:" + selectedTab, "tracks:" + selectedTab) > 0
     } else if (collectionOpenIn(selectedTab)) {
       openCollection({ collection: true, kind: openedCollection.kind,
         id: openedCollection.id, title: openedCollection.title })
@@ -353,9 +367,9 @@ BarWidget {
   }
 
   function loadMoreTracks(yPosition, heightRatio, atEnd, userInitiated) {
-    if (!isPageTab(selectedTab)) return
-    var requestedCount = selectedTab === "home" ? homeLoadMoreAtCount : feedLoadMoreAtCount
-    var hasMore = selectedTab === "home" ? homeHasMore : feedHasMore
+    if (!isPagedTab(selectedTab)) return
+    var requestedCount = loadMoreAtCountFor(selectedTab)
+    var hasMore = hasMoreFor(selectedTab)
     if (!backendConnected || !running || !loggedIn
         || !SoundCloudModel.shouldLoadMoreTracks({
           userInitiated: userInitiated,
@@ -367,13 +381,8 @@ BarWidget {
           requestedCount: requestedCount,
           pending: loadMorePending
         })) return
-    if (selectedTab === "home") {
-      homeLoadMorePending = true
-      homeLoadMoreAtCount = tracks.length
-    } else {
-      feedLoadMorePending = true
-      feedLoadMoreAtCount = tracks.length
-    }
+    setLoadMorePending(selectedTab, true)
+    setLoadMoreAtCount(selectedTab, tracks.length)
     if (sendCommand("load-more:" + selectedTab, "load-more:" + selectedTab) === 0) {
       setLoadMorePending(selectedTab, false)
     }
@@ -382,10 +391,12 @@ BarWidget {
   function setLoadMorePending(sourceTab, pending) {
     if (sourceTab === "home") homeLoadMorePending = pending
     else if (sourceTab === "feed") feedLoadMorePending = pending
+    else if (sourceTab === "likes") likesLoadMorePending = pending
+    else if (sourceTab === "history") historyLoadMorePending = pending
   }
 
   function applyTracks(result, sourceTab) {
-    var cached = sourceTab === "home" ? homeTracks : feedTracks
+    var cached = tracksFor(sourceTab)
     var applied = SoundCloudModel.applyTrackResult(cached, result)
     var previousContentY = selectedTab === sourceTab && result && result.reset !== true
       ? SoundCloudModel.contentYAfterTrackUpdate(
@@ -394,6 +405,8 @@ BarWidget {
     if (!result || result.pending !== true) {
       if (sourceTab === "home") homeTracks = applied.tracks
       else if (sourceTab === "feed") feedTracks = applied.tracks
+      else if (sourceTab === "likes") likesTracks = applied.tracks
+      else if (sourceTab === "history") historyTracks = applied.tracks
     }
     if (selectedTab === sourceTab) tracks = applied.tracks
     if (previousContentY !== null) {
@@ -405,19 +418,15 @@ BarWidget {
       })
     }
     if (result && result.hasMore === false) {
-      if (sourceTab === "home") homeHasMore = false
-      else if (sourceTab === "feed") feedHasMore = false
+      setHasMore(sourceTab, false)
     } else if (result && result.reset === true) {
-      if (sourceTab === "home") {
-        homeHasMore = true
-        homeLoadMoreAtCount = 0
-      } else if (sourceTab === "feed") {
-        feedHasMore = true
-        feedLoadMoreAtCount = 0
-      }
+      setHasMore(sourceTab, true)
+      setLoadMoreAtCount(sourceTab, 0)
     }
-    if (result && result.error) lastError = String(result.error)
-    if (selectedTab === sourceTab) tracksLoading = applied.loading
+    if (selectedTab === sourceTab) {
+      if (result && result.error) lastError = String(result.error)
+      tracksLoading = applied.loading
+    }
   }
 
   function requestTrackArtwork(artworkId) {
@@ -487,19 +496,22 @@ BarWidget {
     homeLoadMorePending = false
     feedLoadMorePending = false
     activeSearchRequestId = 0
-    likesPending = false
+    likesLoadMorePending = false
+    historyLoadMorePending = false
+    homeLoadMoreAtCount = 0
+    feedLoadMoreAtCount = 0
+    likesLoadMoreAtCount = 0
+    historyLoadMoreAtCount = 0
     mixesPending = false
     activeCollectionRequestId = 0
     // Another daemon does not know these lists, so it could not queue them.
-    likesLoaded = false
-    likesTracks = []
     mixesLoaded = false
     mixesRows = []
     openedCollection = null
     collectionTracks = []
     searchQuery = ""
     searchTracks = []
-    if (!isPageTab(selectedTab)) tracks = []
+    if (!isPagedTab(selectedTab)) tracks = []
     trackArtworkPending = ({})
     tracksLoading = false
     trackLoadAttempts = 0
@@ -602,8 +614,8 @@ BarWidget {
       artist = String(state.artist || "").slice(0, 256)
       waveformLevels = Array.isArray(state.waveform) ? state.waveform : []
     }
-    if (popupOpen && loggedIn && !wasLoggedIn && tracks.length === 0 && isPageTab(selectedTab)) {
-      sendCommand(selectedTab, "action")
+    if (popupOpen && loggedIn && !wasLoggedIn && tracks.length === 0 && isPagedTab(selectedTab)) {
+      if (isPageTab(selectedTab)) sendCommand(selectedTab, "action")
       trackReloadTimer.restart()
     }
   }
@@ -628,11 +640,10 @@ BarWidget {
       var messageSource = String(message.source || "")
       setLoadMorePending(messageSource, false)
       if (message.error && Number(message.addedCount || 0) === 0) {
-        if (messageSource === "home") homeLoadMoreAtCount = 0
-        else if (messageSource === "feed") feedLoadMoreAtCount = 0
+        setLoadMoreAtCount(messageSource, 0)
       }
       applyTracks(message, messageSource)
-      if (message.cached !== true) trackLoadAttempts = 50
+      if (message.cached !== true && messageSource === selectedTab) trackLoadAttempts = 50
       return
     }
     if (message.type !== "response") return
@@ -655,17 +666,10 @@ BarWidget {
       var requestedSource = kind.substring(10)
       if (message.started !== true) {
         setLoadMorePending(requestedSource, false)
-        if (requestedSource === "home") homeLoadMoreAtCount = 0
-        else if (requestedSource === "feed") feedLoadMoreAtCount = 0
+        setLoadMoreAtCount(requestedSource, 0)
       }
-      if (message.hasMore === false) {
-        if (requestedSource === "home") homeHasMore = false
-        else if (requestedSource === "feed") feedHasMore = false
-      }
-      if (message.ok !== true) {
-        if (requestedSource === "home") homeLoadMoreAtCount = 0
-        else if (requestedSource === "feed") feedLoadMoreAtCount = 0
-      }
+      if (message.hasMore === false) setHasMore(requestedSource, false)
+      if (message.ok !== true) setLoadMoreAtCount(requestedSource, 0)
     } else if (kind && kind.indexOf("artwork:") === 0) {
       var artworkId = kind.substring(8)
       var pendingArtwork = Object.assign({}, trackArtworkPending)
@@ -682,8 +686,6 @@ BarWidget {
       }
     } else if (kind === "search") {
       applySearchResult(message)
-    } else if (kind === "likes") {
-      applyLikesResult(message)
     } else if (kind === "mixes") {
       applyMixesResult(message)
     } else if (kind === "collection") {
@@ -691,10 +693,7 @@ BarWidget {
     } else if (kind === "like") {
       likeBusy = false
       if (message.ok !== true) lastError = String(message.error || "SoundCloud could not update this like")
-      else {
-        likesLoaded = false
-        if (SoundCloudModel.isCurrentTrack(message.playbackId, root.playbackId)) liked = message.liked === true
-      }
+      else if (SoundCloudModel.isCurrentTrack(message.playbackId, root.playbackId)) liked = message.liked === true
     } else if (kind === "action") {
       actionBusy = false
       if (message.ok !== true) lastError = String(message.error || "SoundCloud action failed")
@@ -1254,6 +1253,13 @@ BarWidget {
         }
 
         Button {
+          text: "History"
+          foreground: root.bar.foreground
+          selected: root.selectedTab === "history"
+          onClicked: root.selectTab("history")
+        }
+
+        Button {
           text: "Mixes"
           foreground: root.bar.foreground
           selected: root.selectedTab === "mixes"
@@ -1266,20 +1272,43 @@ BarWidget {
           selected: root.selectedTab === "search"
           onClicked: root.selectTab("search")
         }
+      }
 
-        Button {
-          iconText: "󰑐"
-          foreground: root.bar.foreground
-          enabled: !root.actionBusy
-          onClicked: root.refreshCurrentList()
+      Item {
+        width: parent.width
+        height: listActions.implicitHeight
+        visible: root.running && root.loggedIn
+
+        Row {
+          id: listActions
+          spacing: Style.space(4)
+
+          Button {
+            iconText: "󰑐"
+            foreground: root.bar.foreground
+            enabled: !root.actionBusy
+            onClicked: root.refreshCurrentList()
+          }
+
+          Button {
+            iconText: "󰒝"
+            foreground: root.bar.foreground
+            enabled: root.canShuffle && !root.actionBusy
+            opacity: enabled ? 1 : 0.4
+            onClicked: root.shuffleCurrentList()
+          }
         }
 
+        // Opens SoundCloud's Library in the browser, so it sits apart from the in-popup tabs.
         Button {
-          iconText: "󰒝"
+          anchors.right: parent.right
+          anchors.rightMargin: Style.space(6)
+          text: "Library ↗"
           foreground: root.bar.foreground
-          enabled: root.canShuffle && !root.actionBusy
-          opacity: enabled ? 1 : 0.4
-          onClicked: root.shuffleCurrentList()
+          onClicked: {
+            Quickshell.execDetached(["omarchy", "launch", "browser", "https://soundcloud.com/you/library"])
+            root.close()
+          }
         }
       }
 
@@ -1510,7 +1539,7 @@ BarWidget {
           textFormat: Text.PlainText
           text: root.collectionOpenIn(root.selectedTab) ? "Loading tracks…"
             : (root.selectedTab === "search" ? "Searching…"
-            : "Loading " + ({ home: "Home", feed: "Feed", likes: "Likes", mixes: "your mixes" })[root.selectedTab] + "…")
+            : "Loading " + ({ home: "Home", feed: "Feed", likes: "Likes", history: "History", mixes: "your mixes" })[root.selectedTab] + "…")
           color: root.dim
           font.family: root.bar.fontFamily
           font.pixelSize: Style.font.body
@@ -1527,6 +1556,7 @@ BarWidget {
             elide: Text.ElideRight
             textFormat: Text.PlainText
             text: root.selectedTab === "likes" ? "No liked tracks yet"
+              : root.selectedTab === "history" ? "No listening history yet"
               : (root.selectedTab === "mixes" && !root.collectionOpenIn("mixes") ? "No mixes yet"
               : (root.selectedTab !== "search" || root.collectionOpenIn("search") ? "No tracks found"
               : (root.searchQuery === "" ? "Type a search and press Enter" : "No results for “" + root.searchQuery + "”")))

@@ -11,6 +11,9 @@ def _bounded_string(value: object, maximum: int) -> str | None:
         return None
     return value
 
+def _truncate_utf8(value: str, maximum: int) -> str:
+    return value.encode("utf-8", "ignore")[:maximum].decode("utf-8", "ignore")
+
 def _finite_number(value: object, minimum: float, maximum: float) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
@@ -114,7 +117,7 @@ def sanitize_track_cache(payload: object) -> dict[str, list[dict[str, object]]]:
     if not isinstance(payload, dict):
         return {}
     sanitized = {}
-    for source in ("home", "feed"):
+    for source in TRACK_SOURCES:
         tracks = payload.get(source)
         if not isinstance(tracks, list) or not tracks:
             continue

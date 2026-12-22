@@ -1,5 +1,6 @@
 import contextlib
 import importlib.util
+import http.client
 import io
 import json
 import os
@@ -670,7 +671,7 @@ class BackendCommandTest(unittest.TestCase):
         self.assertIsNone(app.track_source_from_command("tracks:https://evil.example"))
 
     def test_cli_does_not_offer_bare_tracks_command(self):
-        # The backend only answers tracks:home and tracks:feed, so a bare
+        # The backend only answers tracks:<list>, so a bare
         # `tracks` CLI command always failed with "unknown command".
         app = load_module()
 
@@ -1608,9 +1609,11 @@ eval({json.dumps(capture_script)});
 
 
 class FakeSoundCloudApi:
-    def __init__(self, user_id=42, liked_ids=(7,)):
+    def __init__(self, user_id=42, liked_ids=(7,), like_items=(), history_items=()):
         self.user_id = user_id
         self.liked_ids = list(liked_ids)
+        self.like_items = list(like_items)
+        self.history_items = list(history_items)
         self.calls = []
         self.fail_writes = False
 
@@ -1626,12 +1629,446 @@ class FakeSoundCloudApi:
                 if offset + 2 < len(self.liked_ids) else None
             )
             return {"collection": page, "next_href": next_href}
+        if method == "GET" and path.startswith(f"/users/{self.user_id}/track_likes?"):
+            offset = int(path.partition("offset=")[2] or 0)
+            page = self.like_items[offset:offset + 2]
+            next_href = (
+                f"https://api-v2.soundcloud.com/users/{self.user_id}/track_likes?limit=2&offset={offset + 2}"
+                if offset + 2 < len(self.like_items) else None
+            )
+            return {"collection": page, "next_href": next_href}
+        if method == "GET" and path.startswith("/me/play-history/tracks?"):
+            offset = int(path.partition("offset=")[2] or 0)
+            page = self.history_items[offset:offset + 2]
+            next_href = (
+                f"https://api-v2.soundcloud.com/me/play-history/tracks?limit=2&offset={offset + 2}"
+                if offset + 2 < len(self.history_items) else None
+            )
+            return {"collection": page, "next_href": next_href}
         raise AssertionError(f"unexpected API read {method} {path}")
 
     def write(self, user_id, track_id, liked, token):
         self.calls.append(("PUT" if liked else "DELETE", f"/users/{user_id}/track_likes/{track_id}", token))
         if self.fail_writes:
             raise OSError("like request failed with HTTP 403")
+
+
+def like_item(track_id, **overrides):
+    track = {
+        "id": track_id,
+        "title": f"Song {track_id}",
+        "duration": 180000,
+        "permalink_url": f"https://soundcloud.com/artist/song-{track_id}",
+        "artwork_url": "https://i1.sndcdn.com/artworks-abc-large.jpg",
+        "playback_count": 12,
+        "user": {"username": "Artist"},
+    }
+    track.update(overrides)
+    return {"kind": "like", "created_at": "2026-10-01T00:00:00Z", "track": track}
+
+
+class LikedTracksTest(unittest.TestCase):
+    def test_like_entries_become_playable_track_rows(self):
+        app = load_module()
+
+        row = app.track_from_entry(like_item(123))
+
+        self.assertEqual(row, {
+            "playbackId": "soundcloud:tracks:123",
+            "title": "Song 123",
+            "artist": "Artist",
+            "url": "https://soundcloud.com/artist/song-123",
+            "artUrl": "https://i1.sndcdn.com/artworks-abc-large.jpg",
+            "playCount": 12,
+            "durationMs": 180000,
+        })
+        # The row must survive the same validation the Home and Feed lists get.
+        self.assertEqual(len(app.validate_tracks_payload({"tracks": [row]})["tracks"]), 1)
+
+    def test_like_rows_fall_back_to_the_uploader_avatar_and_publisher_artist(self):
+        app = load_module()
+        item = like_item(5, artwork_url=None, user={"avatar_url": "https://i1.sndcdn.com/avatar.jpg"},
+                         publisher_metadata={"artist": "Credited"})
+
+        row = app.track_from_entry(item)
+
+        self.assertEqual(row["artUrl"], "https://i1.sndcdn.com/avatar.jpg")
+        self.assertEqual(row["artist"], "Credited")
+
+    def test_unusable_like_entries_are_skipped(self):
+        app = load_module()
+
+        self.assertIsNone(app.track_from_entry(None))
+        self.assertIsNone(app.track_from_entry({"kind": "like", "track": None}))
+        self.assertIsNone(app.track_from_entry(like_item(0)))
+        self.assertIsNone(app.track_from_entry(like_item(True)))
+        self.assertIsNone(app.track_from_entry(like_item(7, title="  ")))
+        self.assertIsNone(app.track_from_entry(like_item(7, duration=None)))
+        self.assertIsNone(app.track_from_entry(like_item(7, permalink_url="")))
+
+    def test_oversized_like_fields_are_truncated_instead_of_rejecting_the_page(self):
+        app = load_module()
+
+        row = app.track_from_entry(like_item(9, title="t" * 2000, user={"username": "a" * 2000}))
+
+        self.assertEqual(len(row["title"]), 512)
+        self.assertEqual(len(row["artist"]), 256)
+        self.assertEqual(len(app.validate_tracks_payload({"tracks": [row]})["tracks"]), 1)
+
+    def test_long_multibyte_names_are_cut_to_the_byte_limits(self):
+        app = load_module()
+
+        row = app.track_from_entry(like_item(9, title="夜" * 300, user={"username": "\U0001f3b5" * 200}))
+
+        self.assertEqual(row["title"], "夜" * (app.MAX_TITLE_BYTES // 3))
+        self.assertEqual(row["artist"], "\U0001f3b5" * (app.MAX_ARTIST_BYTES // 4))
+
+    def test_an_entry_the_track_list_would_reject_is_skipped_on_its_own(self):
+        app = load_module()
+        elsewhere = like_item(1, permalink_url="https://evil.example/song")
+        api = FakeSoundCloudApi(like_items=[elsewhere, like_item(2)])
+
+        tracks, _cursor = app.TrackLikes(lambda: "token", api.write, request=api).tracks_page("likes")
+
+        self.assertEqual([t["playbackId"] for t in tracks], ["soundcloud:tracks:2"])
+
+    def test_liked_tracks_load_newest_first_page_by_page(self):
+        app = load_module()
+        api = FakeSoundCloudApi(user_id=42, like_items=[like_item(n) for n in (1, 2, 3)])
+        likes = app.TrackLikes(lambda: "token", api.write, request=api)
+
+        first, cursor = likes.tracks_page("likes")
+        second, last = likes.tracks_page("likes", cursor)
+
+        self.assertEqual([t["playbackId"] for t in first], ["soundcloud:tracks:1", "soundcloud:tracks:2"])
+        self.assertEqual([t["playbackId"] for t in second], ["soundcloud:tracks:3"])
+        self.assertIsNone(last)
+        self.assertEqual(
+            [path for _method, path, _token in api.calls if "track_likes" in path],
+            [
+                "/users/42/track_likes?limit=24",
+                "/users/42/track_likes?limit=2&offset=2",
+            ],
+        )
+
+    def test_liked_tracks_do_not_load_every_liked_id_first(self):
+        app = load_module()
+        api = FakeSoundCloudApi(like_items=[like_item(1)])
+        likes = app.TrackLikes(lambda: "token", api.write, request=api)
+
+        likes.tracks_page("likes")
+
+        self.assertFalse(any("track_likes/ids" in path for _method, path, _token in api.calls))
+
+    def test_track_lists_do_not_wait_for_the_liked_id_download(self):
+        app = load_module()
+        api = FakeSoundCloudApi(like_items=[like_item(1)])
+        likes = app.TrackLikes(lambda: "token", api.write, request=api)
+        pages = []
+        reader = threading.Thread(target=lambda: pages.append(likes.tracks_page("likes")), daemon=True)
+
+        with likes.lock:
+            reader.start()
+            reader.join(5)
+            self.assertEqual(len(pages), 1)
+
+    def test_liked_tracks_skip_unusable_entries_but_keep_paging(self):
+        app = load_module()
+        api = FakeSoundCloudApi(like_items=[{"kind": "like", "track": None}, like_item(2), like_item(3)])
+        likes = app.TrackLikes(lambda: "token", api.write, request=api)
+
+        tracks, cursor = likes.tracks_page("likes")
+        next_tracks, _cursor = likes.tracks_page("likes", cursor)
+
+        self.assertEqual([t["playbackId"] for t in tracks], ["soundcloud:tracks:2"])
+        self.assertEqual([t["playbackId"] for t in next_tracks], ["soundcloud:tracks:3"])
+
+    def test_liked_tracks_never_follow_a_cursor_off_soundcloud_or_to_another_path(self):
+        app = load_module()
+        for next_href in (
+            "https://evil.example/users/1/track_likes?offset=2",
+            "http://api-v2.soundcloud.com/users/1/track_likes?offset=2",
+            "https://api-v2.soundcloud.com/users/2/track_likes?offset=2",
+            "https://api-v2.soundcloud.com/me/track_likes/ids?offset=2",
+            None,
+        ):
+            def request(method, path, token, maximum=0, next_href=next_href):
+                if path == "/me":
+                    return {"id": 1}
+                return {"collection": [like_item(3)], "next_href": next_href}
+
+            likes = app.TrackLikes(lambda: "token", None, request=request)
+
+            _tracks, cursor = likes.tracks_page("likes")
+
+            self.assertIsNone(cursor, next_href)
+
+    def test_signed_out_liked_tracks_never_call_the_api(self):
+        app = load_module()
+        api = FakeSoundCloudApi(like_items=[like_item(1)])
+        likes = app.TrackLikes(lambda: None, api.write, request=api)
+
+        with self.assertRaises(PermissionError):
+            likes.tracks_page("likes")
+
+        self.assertEqual(api.calls, [])
+
+    def test_invalid_likes_response_is_an_error(self):
+        app = load_module()
+
+        def request(method, path, token, maximum=0):
+            return {"id": 1} if path == "/me" else {"collection": "nope"}
+
+        likes = app.TrackLikes(lambda: "token", None, request=request)
+
+        with self.assertRaises(ValueError):
+            likes.tracks_page("likes")
+
+    def test_play_history_entries_load_like_liked_tracks(self):
+        app = load_module()
+        entries = [{"played_at": 1, "track_id": n, "track": like_item(n)["track"]} for n in (1, 2, 3)]
+        api = FakeSoundCloudApi(history_items=entries)
+        likes = app.TrackLikes(lambda: "token", api.write, request=api)
+
+        first, cursor = likes.tracks_page("history")
+        second, last = likes.tracks_page("history", cursor)
+
+        self.assertEqual([t["playbackId"] for t in first], ["soundcloud:tracks:1", "soundcloud:tracks:2"])
+        self.assertEqual([t["playbackId"] for t in second], ["soundcloud:tracks:3"])
+        self.assertIsNone(last)
+        self.assertEqual(
+            [path for _method, path, _token in api.calls if "play-history" in path],
+            ["/me/play-history/tracks?limit=24", "/me/play-history/tracks?limit=2&offset=2"],
+        )
+
+    def test_history_never_follows_a_cursor_to_the_likes_path_or_off_soundcloud(self):
+        app = load_module()
+        for next_href in (
+            "https://api-v2.soundcloud.com/users/1/track_likes?offset=2",
+            "https://evil.example/me/play-history/tracks?offset=2",
+        ):
+            def request(method, path, token, maximum=0, next_href=next_href):
+                if path == "/me":
+                    return {"id": 1}
+                return {"collection": [like_item(3)], "next_href": next_href}
+
+            _tracks, cursor = app.TrackLikes(lambda: "token", None, request=request).tracks_page("history")
+
+            self.assertIsNone(cursor, next_href)
+
+    def test_account_list_commands_accept_only_known_sources(self):
+        app = load_module()
+
+        self.assertEqual(app.api_list_source_from_command("tracks:likes", "tracks:"), "likes")
+        self.assertEqual(app.api_list_source_from_command("tracks:history", "tracks:"), "history")
+        self.assertEqual(app.api_list_source_from_command("load-more:history", "load-more:"), "history")
+        self.assertIsNone(app.api_list_source_from_command("tracks:feed", "tracks:"))
+        self.assertIsNone(app.api_list_source_from_command("load-more:likes", "tracks:"))
+        self.assertIsNone(app.api_list_source_from_command("tracks:../me", "tracks:"))
+        self.assertIsNone(app.api_list_source_from_command("likes", "tracks:"))
+
+    def test_likes_survive_a_restart_through_the_track_cache(self):
+        app = load_module()
+        row = app.track_from_entry(like_item(4))
+
+        cache = app.sanitize_track_cache({"likes": [row], "history": [row], "home": []})
+
+        self.assertEqual(cache, {"likes": [row], "history": [row]})
+
+
+class AccountTrackListsTest(unittest.TestCase):
+    def setUp(self):
+        self.app = load_module()
+        self.now = 1000.0
+        self.token = "token-a"
+        self.cache = {}
+        self.published = []
+        self.workers = []
+        self.answers = {}
+        self.lists = self.app.AccountTrackLists(
+            lambda: self.token,
+            self.fetch_page,
+            self.cache,
+            lambda *update: self.published.append(update),
+            lambda callback, *args: callback(*args),
+            spawn=self.workers.append,
+            clock=lambda: self.now,
+        )
+
+    def fetch_page(self, _source, cursor):
+        answer = self.answers[cursor]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    def rows(self, *track_ids):
+        return [self.app.track_from_entry(like_item(track_id)) for track_id in track_ids]
+
+    def finish_loading(self):
+        while self.workers:
+            self.workers.pop(0)()
+
+    def test_an_empty_list_stops_loading_once_soundcloud_has_answered(self):
+        self.answers[None] = ([], None)
+
+        self.assertEqual(self.lists.open("likes"), ([], True))
+        self.finish_loading()
+
+        self.assertEqual(self.lists.open("likes"), ([], False))
+
+    def test_removing_the_last_like_empties_the_cached_list(self):
+        self.cache["likes"] = self.rows(1)
+        self.answers[None] = ([], None)
+
+        self.lists.open("likes")
+        self.finish_loading()
+
+        self.assertEqual(self.lists.open("likes"), ([], False))
+
+    def test_a_recent_list_is_reused_and_an_old_one_is_refreshed(self):
+        self.answers[None] = (self.rows(1), None)
+        self.lists.open("likes")
+        self.finish_loading()
+
+        self.now += self.app.API_LIST_REFRESH_SECONDS
+        self.lists.open("likes")
+        self.assertEqual(self.workers, [])
+
+        self.now += 1
+        self.assertEqual(self.lists.open("likes"), (self.rows(1), False))
+        self.assertEqual(len(self.workers), 1)
+
+    def test_a_like_changed_while_the_list_loads_still_refreshes_it_next_time(self):
+        self.answers[None] = (self.rows(1), None)
+        self.lists.open("likes")
+        self.now += 1
+        self.lists.mark_outdated("likes")
+        self.now += 1
+        self.finish_loading()
+
+        self.lists.open("likes")
+
+        self.assertEqual(len(self.workers), 1)
+
+    def test_loading_more_pages_does_not_postpone_the_refresh(self):
+        self.answers = {None: (self.rows(1), "next"), "next": (self.rows(2), None)}
+        self.lists.open("likes")
+        self.finish_loading()
+        self.now += self.app.API_LIST_REFRESH_SECONDS
+        self.lists.load_more("likes")
+        self.finish_loading()
+        self.now += 1
+
+        self.lists.open("likes")
+
+        self.assertEqual(len(self.workers), 1)
+
+    def test_next_pages_are_appended_until_the_last_one(self):
+        self.answers = {None: (self.rows(1), "next"), "next": (self.rows(2), None)}
+        self.lists.open("history")
+        self.finish_loading()
+
+        self.assertEqual(self.lists.load_more("history"), (True, True))
+        self.finish_loading()
+
+        self.assertEqual(self.cache["history"], self.rows(1, 2))
+        self.assertEqual(self.published[-1], ("history", self.rows(1, 2), False, False, 1, ""))
+        self.assertEqual(self.lists.load_more("history"), (False, False))
+
+    def test_pages_without_new_tracks_are_skipped_to_reach_older_ones(self):
+        self.answers = {
+            None: ([], "repeats"),
+            "repeats": (self.rows(1), "same-again"),
+            "same-again": (self.rows(1), "older"),
+            "older": (self.rows(2), None),
+        }
+        self.lists.open("history")
+        self.finish_loading()
+        self.assertEqual(self.cache["history"], self.rows(1))
+
+        self.lists.load_more("history")
+        self.finish_loading()
+
+        self.assertEqual(self.cache["history"], self.rows(1, 2))
+
+    def test_a_cursor_that_loops_without_new_tracks_ends_the_list(self):
+        self.answers = {None: (self.rows(1), "loop"), "loop": (self.rows(1), "loop")}
+        self.lists.open("history")
+        self.finish_loading()
+        self.lists.load_more("history")
+
+        for _page in range(self.lists.MAX_PAGES_WITHOUT_NEW_TRACKS):
+            self.workers.pop(0)()
+
+        self.assertEqual(self.workers, [])
+        self.assertEqual(self.published[-1], ("history", self.rows(1), False, False, 0, ""))
+
+    def test_a_failed_page_keeps_the_list_and_can_be_retried(self):
+        self.answers = {None: (self.rows(1), "next"), "next": OSError("offline")}
+        self.lists.open("likes")
+        self.finish_loading()
+        self.lists.load_more("likes")
+        self.finish_loading()
+
+        self.assertEqual(self.published[-1], ("likes", self.rows(1), False, True, 0, "Could not load your likes"))
+        self.assertEqual(self.lists.load_more("likes"), (True, True))
+
+    def test_another_account_never_sees_the_previous_accounts_lists(self):
+        self.answers[None] = (self.rows(1), "account-a-cursor")
+        self.lists.open("likes")
+        self.lists.open("history")
+        likes_worker, slow_history_worker = self.workers
+        self.workers.clear()
+        likes_worker()
+
+        self.token = "token-b"
+
+        self.assertEqual(self.lists.load_more("likes"), (False, False))
+        self.assertEqual(self.published[-2:], [
+            ("likes", [], True, False, 0, ""),
+            ("history", [], True, False, 0, ""),
+        ])
+        self.assertEqual(self.lists.open("likes"), ([], True))
+        self.published.clear()
+        slow_history_worker()
+        self.assertEqual(self.published, [])
+        self.assertNotIn("history", self.cache)
+
+    def test_the_cache_from_before_a_restart_is_shown_while_it_refreshes(self):
+        self.cache["likes"] = self.rows(1)
+
+        self.assertEqual(self.lists.open("likes"), (self.rows(1), False))
+        self.assertEqual(len(self.workers), 1)
+
+
+class PlaybackTracksTest(unittest.TestCase):
+    def test_every_track_stays_playable_when_all_lists_are_full(self):
+        app = load_module()
+        remembered = {}
+        lists = [
+            [{"playbackId": f"soundcloud:tracks:{index * 1000 + number}"} for number in range(1, app.MAX_TRACKS + 1)]
+            for index in range(len(app.TRACK_SOURCES))
+        ]
+
+        for tracks in lists:
+            app.remember_playback_tracks(remembered, tracks)
+
+        for tracks in lists:
+            for track in tracks:
+                self.assertIn(track["playbackId"], remembered)
+
+    def test_the_tracks_seen_longest_ago_are_forgotten_first(self):
+        app = load_module()
+        remembered = {}
+        capacity = app.MAX_LISTED_TRACKS
+        rows = [{"playbackId": f"soundcloud:tracks:{number}"} for number in range(1, capacity + 2)]
+
+        app.remember_playback_tracks(remembered, rows[:-1])
+        app.remember_playback_tracks(remembered, rows[:1])
+        app.remember_playback_tracks(remembered, rows[-1:])
+
+        self.assertIn("soundcloud:tracks:1", remembered)
+        self.assertNotIn("soundcloud:tracks:2", remembered)
 
 
 class TrackLikesTest(unittest.TestCase):
@@ -1825,6 +2262,10 @@ global.fetch = async (url, init) => {{
             self.assertEqual(app.soundcloud_api_request("GET", "/me", "token"), {"id": 1})
             with self.assertRaises(ValueError):
                 app.soundcloud_api_request("GET", "@evil.example/me", "token")
+
+        with mock.patch.object(app._api_opener, "open", side_effect=http.client.IncompleteRead(b"")):
+            with self.assertRaises(OSError):
+                app.soundcloud_api_request("GET", "/me", "token")
 
         self.assertEqual(len(seen), 1)
         self.assertEqual(seen[0].full_url, "https://api-v2.soundcloud.com/me")
@@ -2051,9 +2492,6 @@ class BarWidgetTest(unittest.TestCase):
     def test_popup_uses_seekable_waveform_instead_of_feed_buttons(self):
         qml = (PLUGIN_ROOT / "BarWidget.qml").read_text()
 
-        # Likes is a list tab fed by the API, not a button that navigates the page.
-        self.assertNotIn('runAction("likes"', qml)
-        self.assertIn('sendCommand("likes", "likes")', qml)
         self.assertNotIn('text: "Following"', qml)
         self.assertIn("Canvas {", qml)
         self.assertIn('root.runAction("seek"', qml)
@@ -2584,9 +3022,8 @@ eval({json.dumps(app.api_request_capture_script())});
         self.assertIn("error", result["refused"])
         self.assertNotIn("private-test-value", completed.stdout)
 
-    def test_likes_read_the_signed_in_account_and_volume_reaches_page_media(self):
+    def test_volume_reaches_page_media(self):
         app = load_module()
-        likes = json.dumps({"collection": [{"track": self.api_track(8, "Liked")}]})
         harness = self.PRELUDE + f"""
 class FakeMedia {{ constructor() {{ this.paused = true; this.volume = 1; }}
   play() {{ this.paused = false; return Promise.resolve(); }} pause() {{ this.paused = true; }} }}
@@ -2595,28 +3032,22 @@ global.document = {{ querySelector() {{ return null; }}, querySelectorAll() {{ r
 window.fetch = async function(input) {{
   const url = typeof input === 'string' ? input : input.url;
   calls.push(url);
-  let payload = {{ collection: [] }};
-  if (url.includes('/me?') || url.endsWith('/me')) payload = {{ id: 42 }};
-  else if (url.includes('/users/42/track_likes')) payload = {likes};
-  return new Response(JSON.stringify(payload), {{ status: 200 }});
+  return new Response(JSON.stringify({{ collection: [] }}), {{ status: 200 }});
 }};
 eval({json.dumps(app.api_request_capture_script())});
 (async () => {{
   await window.fetch(new Request('https://api-v2.soundcloud.com/me/library?client_id=public-test',
     {{ headers: {{ authorization: 'OAuth private-test-value' }} }}));
-  const liked = JSON.parse(await window.__omarchyLikes());
   const media = new FakeMedia();
   media.play();
   window.__omarchySetVolume(0.3);
   const later = new FakeMedia();
   later.play();
-  process.stdout.write(JSON.stringify({{ liked, volumes: [media.volume, later.volume], calls }}));
+  process.stdout.write(JSON.stringify({{ volumes: [media.volume, later.volume], calls }}));
 }})().catch((error) => {{ console.error(error); process.exit(1); }});
 """
         completed, result = self.run_node(harness)
 
-        self.assertEqual(result["liked"]["tracks"][0]["title"], "Liked")
-        self.assertEqual(result["liked"]["tracks"][0]["playbackId"], "soundcloud:tracks:8")
         self.assertEqual(result["volumes"], [0.3, 0.3])
         self.assertNotIn("private-test-value", completed.stdout)
 
@@ -2869,7 +3300,7 @@ class ApplicationTest(unittest.TestCase):
         }
 
     def play_from_likes(self, count, number=1):
-        self.app.lists["likes"] = [self.track(n) for n in range(1, count + 1)]
+        self.app.track_cache["likes"] = [self.track(n) for n in range(1, count + 1)]
         self.command(f"play-in:likes:soundcloud:tracks:{number}")
 
     def resolve_track(self, **reply):
@@ -2900,6 +3331,53 @@ class ApplicationTest(unittest.TestCase):
 
     def last_pipeline_state(self):
         return self.app.playback.current.set_state.call_args.args[0]
+
+    def answer_account_lists(self, *pages):
+        pages = iter(pages)
+        self.app.account_lists.load_token = lambda: "token"
+        self.app.account_lists.fetch_page = lambda _source, _cursor: next(pages)
+        self.app.account_lists.spawn = lambda worker: worker()
+
+    def test_account_lists_queue_the_tracks_they_loaded(self):
+        for source in self.backend.API_TRACK_LISTS:
+            with self.subTest(source):
+                self.answer_account_lists(([self.track(1), self.track(2)], None))
+                self.command(f"tracks:{source}")
+                self.command(f"play-in:{source}:soundcloud:tracks:1")
+                self.command("next")
+                self.assertEqual(self.app.playback.metadata["title"], "T2")
+                self.assertEqual(self.app.queue_source, source)
+
+    def test_tracks_loaded_by_scrolling_join_the_queue_when_played(self):
+        self.answer_account_lists(([self.track(1)], "next"), ([self.track(2)], None))
+        self.command("tracks:history")
+        self.command("load-more:history")
+        self.command("play-in:history:soundcloud:tracks:2")
+        self.assertEqual([track["title"] for track in self.app.queue], ["T1", "T2"])
+        self.assertEqual(self.app.queue_index, 1)
+
+    def test_a_history_queue_survives_a_restart(self):
+        self.app.track_cache["history"] = [self.track(1), self.track(2)]
+        self.command("play-in:history:soundcloud:tracks:2")
+        self.app._save_player_state()
+        restarted = self.build()
+        self.assertEqual((restarted.queue_source, restarted.queue_index), ("history", 1))
+
+    def test_refresh_reloads_an_account_list_that_is_still_fresh(self):
+        self.answer_account_lists(([self.track(1)], None), ([self.track(2)], None))
+        self.command("tracks:likes")
+        self.command("tracks:likes")
+        self.assertEqual(self.app.track_cache["likes"], [self.track(1)])
+        self.command("refresh:likes")
+        self.assertEqual(self.app.track_cache["likes"], [self.track(2)])
+
+    def test_opening_an_account_list_leaves_the_web_player_page_alone(self):
+        self.app.webview.uri = "https://soundcloud.com/artist/song"
+        self.app.webview.load_uri = mock.Mock()
+        self.answer_account_lists(([self.track(1)], None), ([self.track(1)], None))
+        self.command("tracks:likes")
+        self.command("refresh:likes")
+        self.app.webview.load_uri.assert_not_called()
 
     def test_an_unavailable_track_is_skipped(self):
         self.play_from_likes(3)
@@ -3217,7 +3695,7 @@ class ApplicationTest(unittest.TestCase):
         self.app._playback_message_received(None, forged)
         self.app._tracks_message_received(None, forged)
         self.assertFalse(self.app.page_playing)
-        self.assertEqual(self.app.track_cache, {})
+        self.assertNotIn("home", self.app.track_cache)
 
     def test_provider_cookies_do_not_crowd_out_the_soundcloud_session(self):
         def cookie(domain):
