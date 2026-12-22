@@ -1,39 +1,14 @@
 """SoundCloud HTTP likes API and bot-check error."""
 from __future__ import annotations
 
-import argparse
-import base64
-import concurrent.futures
-import fcntl
-import hashlib
-import ipaddress
-import json
 import math
-import os
-import pwd
-import re
-import secrets
-import socket
-import sqlite3
-import ssl
-import stat
-import struct
-import subprocess
-import sys
 import threading
 import time
-from collections import OrderedDict
-from dataclasses import dataclass
-from pathlib import Path
-from typing import Mapping, cast
-from urllib.parse import urljoin, urlparse, urlunparse
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from typing import cast
+from urllib.parse import urlparse
 
 from .backend_constants import *  # noqa: F403
-from .commands import oauth_token_from_cookies
 from .media import soundcloud_api_request
-from .paths import log_event
-from .uri import is_playback_id
 
 class BotCheckRequired(OSError):
     """SoundCloud's bot protection answered with a captcha instead of the API."""

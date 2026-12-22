@@ -1,33 +1,14 @@
 """GTK/WebKit application factory (daemon UI + session)."""
 from __future__ import annotations
 
-import argparse
-import base64
-import concurrent.futures
-import fcntl
 import hashlib
-import ipaddress
 import json
-import math
 import os
 import pwd
-import re
-import secrets
-import socket
-import sqlite3
-import ssl
-import stat
-import struct
-import subprocess
-import sys
 import threading
 import time
 from collections import OrderedDict
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Mapping, cast
-from urllib.parse import urljoin, urlparse, urlunparse
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from .backend_constants import *  # noqa: F403
 

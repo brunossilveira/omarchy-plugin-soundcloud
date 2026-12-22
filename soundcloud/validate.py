@@ -1,41 +1,10 @@
 """Validate and sanitize payloads from the page / disk cache."""
 from __future__ import annotations
 
-import argparse
-import base64
-import concurrent.futures
-import fcntl
-import hashlib
-import ipaddress
-import json
 import math
-import os
-import pwd
-import re
-import secrets
-import socket
-import sqlite3
-import ssl
-import stat
-import struct
-import subprocess
-import sys
-import threading
-import time
-from collections import OrderedDict
-from dataclasses import dataclass
-from pathlib import Path
-from typing import Mapping, cast
-from urllib.parse import urljoin, urlparse, urlunparse
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from .backend_constants import *  # noqa: F403
-from .uri import (
-    is_allowed_artwork_uri,
-    is_playback_id,
-    is_soundcloud_uri,
-    normalize_list_artwork_url,
-)
+from .uri import is_allowed_artwork_uri, is_playback_id, is_soundcloud_uri
 
 def _bounded_string(value: object, maximum: int) -> str | None:
     if not isinstance(value, str) or len(value.encode("utf-8")) > maximum:

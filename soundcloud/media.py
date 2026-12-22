@@ -1,47 +1,16 @@
 """GStreamer playback and private media / HLS fetching."""
 from __future__ import annotations
 
-import argparse
-import base64
 import concurrent.futures
-import fcntl
-import hashlib
-import ipaddress
 import json
-import math
-import os
-import pwd
-import re
-import secrets
-import socket
-import sqlite3
-import ssl
-import stat
-import struct
-import subprocess
-import sys
 import threading
 import time
-from collections import OrderedDict
-from dataclasses import dataclass
-from pathlib import Path
-from typing import Mapping, cast
-from urllib.parse import urljoin, urlparse, urlunparse
+from typing import cast
+from urllib.parse import urljoin, urlparse
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from .backend_constants import *  # noqa: F403
-from .paths import log_event
-from .uri import is_soundcloud_uri
 from .validate import _bounded_string
-
-def _opener(name: str):
-    """Prefer openers patched on the backend facade (tests), else this module."""
-    import sys
-    facade = sys.modules.get("soundcloud.backend")
-    if facade is not None and hasattr(facade, name):
-        return getattr(facade, name)
-    return globals()[name]
-
 
 def missing_gstreamer_packages(find) -> list[str]:
     return [
@@ -160,7 +129,7 @@ def fetch_private_media(
     if validated is None:
         raise ValueError("invalid media URL")
     request = Request(validated, headers={"User-Agent": "Mozilla/5.0"})
-    with _opener("_media_opener").open(request, timeout=min(15.0, remaining)) as response:
+    with _media_opener.open(request, timeout=min(15.0, remaining)) as response:
         if cancelled():
             raise concurrent.futures.CancelledError
         if validate_stream_uri(response.geturl()) is None:
@@ -231,7 +200,7 @@ def soundcloud_api_request(method: str, path: str, token: str, maximum: int = 25
             "User-Agent": "Mozilla/5.0",
         },
     )
-    with _opener("_api_opener").open(request, timeout=10.0) as response:
+    with _api_opener.open(request, timeout=10.0) as response:
         data = response.read(maximum + 1)
     if len(data) > maximum:
         raise ValueError("API response too large")
@@ -514,4 +483,3 @@ class GstPlayback:
 _media_opener = build_opener(ProxyHandler({}), _NoMediaRedirect)
 
 _api_opener = build_opener(ProxyHandler({}), _NoMediaRedirect)
-

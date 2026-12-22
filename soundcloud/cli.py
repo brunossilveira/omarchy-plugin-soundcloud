@@ -2,32 +2,13 @@
 from __future__ import annotations
 
 import argparse
-import base64
-import concurrent.futures
-import fcntl
-import hashlib
-import ipaddress
 import json
-import math
 import os
-import pwd
-import re
-import secrets
 import socket
-import sqlite3
-import ssl
-import stat
-import struct
 import subprocess
 import sys
-import threading
 import time
-from collections import OrderedDict
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Mapping, cast
-from urllib.parse import urljoin, urlparse, urlunparse
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from .backend_constants import *  # noqa: F403
 
@@ -41,10 +22,6 @@ from .paths import (
     runtime_socket_path,
 )
 from .uri import apply_graphics_workarounds
-
-def _facade():
-    import soundcloud.backend as facade
-    return facade
 
 def request_backend(command: str, timeout: float = 4.0) -> dict[str, object] | None:
     client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -76,10 +53,10 @@ def request_backend(command: str, timeout: float = 4.0) -> dict[str, object] | N
         client.close()
 
 def launch_backend(show: bool) -> dict[str, object]:
-    existing = _facade().request_backend("show" if show else "status", timeout=0.8)
+    existing = request_backend("show" if show else "status", timeout=0.8)
     if existing is not None:
         return existing
-    check = _facade().dependency_check()
+    check = dependency_check()
     if not check["ok"]:
         return {"ok": False, "running": False, "error": check.get("error", "")}
     launcher = Path(__file__).resolve().parents[1] / "soundcloud_app.py"
@@ -173,8 +150,8 @@ def main(argv: list[str] | None = None) -> int:
 
     configure_runtime_event_log()
     try:
-        _facade().apply_graphics_workarounds()
-        check = _facade().dependency_check()
+        apply_graphics_workarounds()
+        check = dependency_check()
         if not check["ok"]:
             print(check.get("error", "GTK/WebKit dependencies are missing"), file=sys.stderr)
             return 1

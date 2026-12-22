@@ -1913,8 +1913,8 @@ class LaunchBackendTest(unittest.TestCase):
 
     def test_missing_dependencies_are_reported_instead_of_starting_a_doomed_backend(self):
         app = load_module()
-        with mock.patch.object(app, "request_backend", return_value=None), \
-                mock.patch.object(app, "dependency_check", return_value=self.missing), \
+        with mock.patch("soundcloud.cli.request_backend", return_value=None), \
+                mock.patch("soundcloud.cli.dependency_check", return_value=self.missing), \
                 mock.patch.object(app.subprocess, "Popen") as popen:
             result = app.launch_backend(show=False)
 
@@ -1924,8 +1924,8 @@ class LaunchBackendTest(unittest.TestCase):
 
     def test_running_backend_is_reused_without_checking_dependencies(self):
         app = load_module()
-        with mock.patch.object(app, "request_backend", return_value={"ok": True, "running": True}), \
-                mock.patch.object(app, "dependency_check") as check:
+        with mock.patch("soundcloud.cli.request_backend", return_value={"ok": True, "running": True}), \
+                mock.patch("soundcloud.cli.dependency_check") as check:
             result = app.launch_backend(show=False)
 
         check.assert_not_called()
@@ -1934,8 +1934,8 @@ class LaunchBackendTest(unittest.TestCase):
     def test_ensure_exits_nonzero_with_the_error_on_stdout(self):
         app = load_module()
         stdout = io.StringIO()
-        with mock.patch.object(app, "request_backend", return_value=None), \
-                mock.patch.object(app, "dependency_check", return_value=self.missing), \
+        with mock.patch("soundcloud.cli.request_backend", return_value=None), \
+                mock.patch("soundcloud.cli.dependency_check", return_value=self.missing), \
                 contextlib.redirect_stdout(stdout):
             code = app.main(["ensure"])
 
@@ -2226,12 +2226,12 @@ XMLHttpRequest.prototype.addEventListener = function() {};
 
     def test_search_command_accepts_only_bounded_printable_queries(self):
         app = load_module()
-        self.assertEqual(app.search_query_from_command("search:  daft punk "), "daft punk")
-        self.assertIsNone(app.search_query_from_command("search:"))
-        self.assertIsNone(app.search_query_from_command("search:   "))
-        self.assertIsNone(app.search_query_from_command("search:a\nb"))
-        self.assertIsNone(app.search_query_from_command("search:" + "x" * 201))
-        self.assertIsNone(app.search_query_from_command("play:soundcloud:tracks:1"))
+        self.assertEqual(app.search_from_command("search:  daft punk "), ("tracks", "daft punk"))
+        self.assertIsNone(app.search_from_command("search:"))
+        self.assertIsNone(app.search_from_command("search:   "))
+        self.assertIsNone(app.search_from_command("search:a\nb"))
+        self.assertIsNone(app.search_from_command("search:" + "x" * 481))
+        self.assertIsNone(app.search_from_command("play:soundcloud:tracks:1"))
 
     def test_search_uses_the_frontends_api_context_and_registers_playable_tracks(self):
         app = load_module()

@@ -1,33 +1,10 @@
 """Parse bar/socket command strings and small queue helpers."""
 from __future__ import annotations
 
-import argparse
-import base64
-import concurrent.futures
-import fcntl
-import hashlib
-import ipaddress
-import json
 import math
-import os
-import pwd
 import re
 import secrets
-import socket
-import sqlite3
-import ssl
-import stat
-import struct
-import subprocess
-import sys
-import threading
-import time
 from collections import OrderedDict
-from dataclasses import dataclass
-from pathlib import Path
-from typing import Mapping, cast
-from urllib.parse import urljoin, urlparse, urlunparse
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from .backend_constants import *  # noqa: F403
 from .uri import is_playback_id
@@ -105,10 +82,6 @@ def search_from_command(command: str) -> tuple[str, str] | None:
             or any(ord(character) < 32 or ord(character) == 127 for character in query)):
         return None
     return SEARCH_KINDS[prefix], query
-
-def search_query_from_command(command: str) -> str | None:
-    found = search_from_command(command)
-    return found[1] if found and command.startswith("search:") else None
 
 def collection_from_command(command: str) -> tuple[str, int] | None:
     match = re.fullmatch(r"open:(playlist|user|mix):([1-9][0-9]{0,15})", command)

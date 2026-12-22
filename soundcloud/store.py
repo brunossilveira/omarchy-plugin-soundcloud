@@ -6,10 +6,8 @@ import os
 import secrets
 import sqlite3
 import stat
-from pathlib import Path
 
-from .backend_constants import MAX_COOKIE_STORE_BYTES, MAX_COOKIES, MAX_TRACK_CACHE_BYTES
-from .paths import ensure_private_directory, log_event, validate_private_file
+from .backend_constants import MAX_COOKIE_STORE_BYTES, MAX_COOKIES
 
 class CookieStore:
     """Descriptor-anchored storage for the small persistent cookie jar."""

@@ -1,7 +1,6 @@
 """Profile paths, desktop entry, runtime socket, and private event log."""
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import secrets
