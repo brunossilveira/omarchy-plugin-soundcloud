@@ -174,7 +174,9 @@ GStreamer. The bar widget talks to the backend over a private Unix socket.
 - Network endpoints: the hidden WebKit view loads the `soundcloud.com` web app,
   which makes its own `api-v2.soundcloud.com` calls and loads whatever
   subresources (scripts, images, analytics) SoundCloud's page includes. Top-level
-  navigation is limited to `soundcloud.com` hosts. The Python backend itself
+  navigation is limited to `soundcloud.com` hosts and SoundCloud's captcha host.
+  Only sign-in popups can also open Google, Apple, and Facebook sign-in pages;
+  their cookies stay in memory and are never saved. The Python backend itself
   fetches audio only from `*.sndcdn.com` and `*.soundcloud.cloud` and artwork only
   from `i1.sndcdn.com`, over HTTPS.
 - WebKit uses an ephemeral in-memory profile and cache; it is never given a

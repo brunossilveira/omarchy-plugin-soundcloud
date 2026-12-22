@@ -798,8 +798,10 @@ def api_tracks_script(source: str) -> str | None:
     }})()"""
 
 
-def api_request_capture_script() -> str:
+def api_request_capture_script(message_key: str = "") -> str:
+    """Page hooks. The backend ignores messages that do not carry message_key."""
     return r"""(() => {
+      const key = MESSAGE_KEY;
       const allowedPaths = new Set(['/stream', '/mixed-selections']);
       const cache = window.__omarchyApiTrackLists || Object.create(null);
       window.__omarchyApiTrackLists = cache;
@@ -1038,6 +1040,7 @@ def api_request_capture_script() -> str:
           current.error = String(error || '').slice(0, 128);
         }
         window.webkit.messageHandlers.omarchyTracks.postMessage(JSON.stringify({
+          key,
           source,
           tracks: [],
           reset: false,
@@ -1094,7 +1097,7 @@ def api_request_capture_script() -> str:
             error: ''
           };
           window.webkit.messageHandlers.omarchyTracks.postMessage(
-            JSON.stringify({ source, tracks, reset, hasMore, addedCount })
+            JSON.stringify({ key, source, tracks, reset, hasMore, addedCount })
           );
         } catch (_) {
           if (context.requestUrl) {
@@ -1246,6 +1249,7 @@ def api_request_capture_script() -> str:
             clearTimeout(timer);
             if (generation !== playbackGeneration) return;
             window.webkit.messageHandlers.omarchyPlayback.postMessage(JSON.stringify({
+              key,
               ok: true,
               requestId,
               streamUrl: stream.href,
@@ -1260,6 +1264,7 @@ def api_request_capture_script() -> str:
           const detail = /^HTTP [0-9]{3}$/.test(String(error && error.message || ''))
             ? ' (' + error.message + ')' : '';
           window.webkit.messageHandlers.omarchyPlayback.postMessage(JSON.stringify({
+            key,
             ok: false,
             requestId,
             error: 'SoundCloud could not resolve this track' + detail
@@ -1401,7 +1406,7 @@ def api_request_capture_script() -> str:
           const started = originalPlay.apply(this, arguments);
           Promise.resolve(started).then(() => {
             if (isAudible(this)) window.webkit.messageHandlers.omarchyPlayback.postMessage(
-              JSON.stringify({ event: 'page-play' }));
+              JSON.stringify({ key, event: 'page-play' }));
           }).catch(() => {});
           return started;
         };
@@ -1478,7 +1483,7 @@ def api_request_capture_script() -> str:
           return JSON.stringify({ tracks: [], error: 'SoundCloud search failed' });
         }
       };
-    })()"""
+    })()""".replace("MESSAGE_KEY", json.dumps(message_key), 1)
 
 
 def api_observation_script() -> str:
@@ -2995,6 +3000,9 @@ def build_application(show_on_start: bool = False):
                 for track in tracks
                 if is_playback_id(track.get("playbackId"))
             }
+            # Sign-in popups share the main view's message handlers, so messages
+            # from provider pages are told apart by this key.
+            self.page_message_key = secrets.token_hex(16)
             self.search_tracks = {}
             self.search_generation = 0
             self.selection_generation = 0
@@ -3067,7 +3075,7 @@ def build_application(show_on_start: bool = False):
                 self._playback_message_received,
             )
             content_manager.add_script(WebKit2.UserScript.new(
-                api_request_capture_script(),
+                api_request_capture_script(self.page_message_key),
                 WebKit2.UserContentInjectedFrames.TOP_FRAME,
                 WebKit2.UserScriptInjectionTime.START,
                 ["https://soundcloud.com/*"],
@@ -3113,7 +3121,9 @@ def build_application(show_on_start: bool = False):
                 if not isinstance(raw, str) or len(raw.encode("utf-8")) > MAX_RESPONSE_BYTES:
                     return
                 payload = json.loads(raw)
-                source = payload.get("source") if isinstance(payload, dict) else None
+                if not isinstance(payload, dict) or payload.get("key") != self.page_message_key:
+                    return
+                source = payload.get("source")
                 if source not in {"home", "feed"}:
                     return
                 page = validate_tracks_payload({"tracks": payload.get("tracks")})
@@ -3181,7 +3191,7 @@ def build_application(show_on_start: bool = False):
                 if not isinstance(raw, str) or len(raw.encode("utf-8")) > 32768:
                     return
                 payload = json.loads(raw)
-                if not isinstance(payload, dict):
+                if not isinstance(payload, dict) or payload.get("key") != self.page_message_key:
                     return
                 if payload.get("event") == "page-play":
                     # The web player started: it wins, so only one player is audible.
@@ -3267,7 +3277,9 @@ def build_application(show_on_start: bool = False):
             try:
                 cookies = manager.get_all_cookies_finish(result)
                 records = []
-                for cookie in cookies[:MAX_COOKIES]:
+                for cookie in cookies:
+                    if len(records) == MAX_COOKIES:
+                        break
                     domain = cookie.get_domain() or ""
                     normalized = domain.lower().lstrip(".").rstrip(".")
                     if normalized != "soundcloud.com" and not normalized.endswith(".soundcloud.com"):

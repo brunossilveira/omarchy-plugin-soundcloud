@@ -858,7 +858,7 @@ eval({json.dumps(capture_script)});
         self.assertIn("url.username || url.password", capture_script)
         self.assertIn("const context = path ? requestContext(input, init) : null", capture_script)
         self.assertIn(
-            "JSON.stringify({ source, tracks, reset, hasMore, addedCount })",
+            "JSON.stringify({ key, source, tracks, reset, hasMore, addedCount })",
             capture_script,
         )
         self.assertNotIn("console.", capture_script)
@@ -2406,6 +2406,7 @@ class PlayerHandoffTest(unittest.TestCase):
 
     def page_message(self, payload):
         message = mock.Mock()
+        payload = {"key": self.app.page_message_key, **payload}
         message.get_js_value.return_value.to_json.return_value = json.dumps(json.dumps(payload))
         self.app._playback_message_received(None, message)
 
@@ -2436,6 +2437,36 @@ class PlayerHandoffTest(unittest.TestCase):
 
         self.assertFalse(self.app.playback.active)
         self.assertEqual(self.app.playback.state, "error")
+
+    def test_messages_from_other_pages_cannot_stop_playback_or_replace_tracks(self):
+        self.select_track()
+        self.stream_resolved(self.app.selection_generation)
+        forged = mock.Mock()
+        forged.get_js_value.return_value.to_json.return_value = json.dumps(json.dumps(
+            {"key": "", "event": "page-play", "source": "home", "reset": True, "tracks": [self.TRACK]}
+        ))
+
+        self.app._playback_message_received(None, forged)
+        self.app._tracks_message_received(None, forged)
+
+        self.assertTrue(self.app.playback.active)
+        self.assertEqual(self.app.track_cache, {})
+
+    def test_page_hooks_sign_their_messages_with_the_backend_key(self):
+        script = self.app_module.api_request_capture_script(self.app.page_message_key)
+        harness = SearchAndPlayerHandoffTest.HARNESS_PRELUDE + SearchAndPlayerHandoffTest.FAKE_MEDIA + f"""
+eval({json.dumps(script)});
+new FakeMedia().play();
+setImmediate(() => process.stdout.write(JSON.stringify(playback)));
+"""
+        completed = subprocess.run(["node", "-e", harness], check=True, capture_output=True, text=True)
+        [message] = json.loads(completed.stdout)
+        self.select_track()
+        self.stream_resolved(self.app.selection_generation)
+
+        self.page_message(message)
+
+        self.assertFalse(self.app.playback.active)
 
     def test_web_player_cancels_a_track_that_is_still_resolving(self):
         self.select_track()
@@ -2518,6 +2549,25 @@ class PlayerHandoffTest(unittest.TestCase):
         self.app._handle_command("play:soundcloud:tracks:22", None, 3)
 
         self.assertEqual(self.app.playback.state, "resolving")
+
+    def test_provider_cookies_do_not_crowd_out_the_soundcloud_session(self):
+        def cookie(domain):
+            fake = mock.Mock()
+            fake.get_domain.return_value = domain
+            fake.get_name.return_value = "session"
+            fake.get_value.return_value = "value"
+            fake.get_path.return_value = "/"
+            fake.get_expires.return_value = None
+            return fake
+
+        manager = mock.Mock()
+        manager.get_all_cookies_finish.return_value = (
+            [cookie(".google.com")] * self.app_module.MAX_COOKIES + [cookie(".soundcloud.com")]
+        )
+        with mock.patch.object(self.app_module.CookieStore, "save") as save:
+            self.app._cookies_collected(manager, None, None)
+
+        self.assertEqual([record["domain"] for record in save.call_args.args[0]], [".soundcloud.com"])
 
 
 if __name__ == "__main__":
