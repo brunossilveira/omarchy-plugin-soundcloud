@@ -4,8 +4,8 @@ SoundCloud playback and browsing in the Omarchy top bar, without a browser tab a
 without official SoundCloud API credentials.
 
 <p>
-  <img src="screenshots/home.png" alt="SoundCloud popup showing the Home tab" width="360">
-  <img src="screenshots/feed.png" alt="SoundCloud popup showing the Feed tab" width="360">
+  <img src="screenshots/home.png" alt="SoundCloud popup on the Home tab, with the playing track at the top and in the bar" width="360">
+  <img src="screenshots/library.png" alt="SoundCloud popup on the Library tab, showing Likes, History, and Mixes" width="360">
 </p>
 
 ## Features
