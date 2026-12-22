@@ -569,7 +569,6 @@ class BackendCommandTest(unittest.TestCase):
         self.assertIn("messageHandlers.omarchyPlayback.postMessage", script)
         self.assertIn("const generation = ++playbackGeneration", script)
         self.assertIn("if (generation !== playbackGeneration) return", script)
-        self.assertIn("if (pageAudio && !pageAudio.paused) pageAudio.pause()", script)
         self.assertNotIn("window.playbackTracks", script)
 
     def test_stream_urls_are_strictly_limited_to_soundcloud_media_hosts(self):
@@ -1002,17 +1001,6 @@ eval({json.dumps(script)});
         self.assertTrue(result["accepted"])
         self.assertEqual(result["playback"][0]["requestId"], 7)
         self.assertNotIn("token=private", json.dumps(result))
-
-    def test_backend_resolution_timeout_invalidates_the_waiting_webkit_generation(self):
-        app = load_module()
-        script = app.api_request_capture_script()
-        source = MODULE_PATH.read_text()
-
-        self.assertIn("const waitDeadline = Date.now() + 30000", script)
-        timeout_method = source[source.index("def _resolution_timed_out"):source.index(
-            "def _respond", source.index("def _resolution_timed_out")
-        )]
-        self.assertIn("self.selection_generation += 1", timeout_method)
 
     def test_gst_selection_uses_a_fresh_pipeline_and_ignores_retired_bus_messages(self):
         app = load_module()
@@ -1927,17 +1915,15 @@ class BarWidgetTest(unittest.TestCase):
         self.assertIn('sendCommand("status", "status")', qml)
         self.assertIn("onBackendConnectedChanged: initializeConnection()", qml)
 
-    def test_track_label_is_tooltip_only(self):
+    def test_tooltip_label_is_stripped_of_markup(self):
         qml = (MODULE_PATH.parent / "BarWidget.qml").read_text()
 
-        self.assertNotIn('visible: !root.bar.vertical && root.title !== ""', qml)
         self.assertIn("showTooltip(root, root.safeTooltipLabel)", qml)
         self.assertIn('replace(/[<>&', qml)
 
-    def test_bar_remains_icon_only_while_popup_uses_artwork(self):
+    def test_now_playing_artwork_uses_backend_data_urls(self):
         qml = (MODULE_PATH.parent / "BarWidget.qml").read_text()
 
-        self.assertNotIn("id: barArtwork", qml)
         self.assertIn('text: ""', qml)
         self.assertIn("source: root.artDataUrl", qml)
         self.assertNotIn("source: track.artUrl", qml)
@@ -2143,10 +2129,6 @@ class BarWidgetTest(unittest.TestCase):
         self.assertIn("python3 soundcloud_app.py stop", readme)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class SearchAndPlayerHandoffTest(unittest.TestCase):
     HARNESS_PRELUDE = """
 const playback = [];
@@ -2164,6 +2146,21 @@ XMLHttpRequest.prototype.send = function() {};
 XMLHttpRequest.prototype.addEventListener = function() {};
 """
 
+    FAKE_MEDIA = """
+class FakeMedia {
+  constructor() { this.paused = true; this.ended = false; this.muted = false; this.blocked = false; }
+  play() {
+    if (this.blocked) return Promise.reject(new Error('NotAllowedError'));
+    this.paused = false;
+    return Promise.resolve();
+  }
+  pause() { this.paused = true; }
+}
+global.HTMLMediaElement = FakeMedia;
+global.document = { querySelector() { return null; }, querySelectorAll() { return []; } };
+window.fetch = async () => new Response('{}', { status: 200 });
+"""
+
     def run_node(self, body):
         completed = subprocess.run(["node", "-e", body], check=True, capture_output=True, text=True)
         return completed, json.loads(completed.stdout)
@@ -2175,6 +2172,10 @@ XMLHttpRequest.prototype.addEventListener = function() {};
         self.assertIsNone(app.search_query_from_command("search:   "))
         self.assertIsNone(app.search_query_from_command("search:a\nb"))
         self.assertIsNone(app.search_query_from_command("search:" + "x" * 201))
+        longest_the_popup_allows = "\u97f3" * 120
+        self.assertEqual(
+            app.search_query_from_command("search:" + longest_the_popup_allows), longest_the_popup_allows
+        )
         self.assertIsNone(app.search_query_from_command("play:soundcloud:tracks:1"))
 
     def test_search_uses_the_frontends_api_context_and_registers_playable_tracks(self):
@@ -2222,22 +2223,17 @@ eval({json.dumps(app.api_request_capture_script())});
     def test_web_player_reports_play_and_can_be_paused(self):
         app = load_module()
         harness = self.HARNESS_PRELUDE + f"""
-class FakeMedia {{
-  constructor() {{ this.paused = true; this.ended = false; }}
-  play() {{ this.paused = false; return Promise.resolve(); }}
-  pause() {{ this.paused = true; }}
-}}
-global.HTMLMediaElement = FakeMedia;
-global.document = {{ querySelector() {{ return null; }}, querySelectorAll() {{ return []; }} }};
-window.fetch = async () => new Response('{{}}', {{ status: 200 }});
+{self.FAKE_MEDIA}
 eval({json.dumps(app.api_request_capture_script())});
 const media = new FakeMedia();
 const idle = window.__omarchyPagePlaying();
 media.play();
 const playing = window.__omarchyPagePlaying();
-const paused = window.__omarchyPausePage();
-process.stdout.write(JSON.stringify({{ idle, playing, paused, after: window.__omarchyPagePlaying(),
-  mediaPaused: media.paused, events: playback }}));
+setImmediate(() => {{
+  const paused = window.__omarchyPausePage();
+  process.stdout.write(JSON.stringify({{ idle, playing, paused, after: window.__omarchyPagePlaying(),
+    mediaPaused: media.paused, events: playback }}));
+}});
 """
         _completed, result = self.run_node(harness)
 
@@ -2246,7 +2242,111 @@ process.stdout.write(JSON.stringify({{ idle, playing, paused, after: window.__om
         self.assertTrue(result["paused"])
         self.assertFalse(result["after"])
         self.assertTrue(result["mediaPaused"])
-        self.assertEqual(result["events"], [{"event": "page-play"}])
+        self.assertEqual([event["event"] for event in result["events"]], ["page-play"])
+
+    def test_playing_a_track_pauses_web_audio_that_is_not_in_the_dom(self):
+        app = load_module()
+        harness = self.HARNESS_PRELUDE + self.FAKE_MEDIA + f"""
+eval({json.dumps(app.api_request_capture_script())});
+const media = new FakeMedia();
+media.play();
+const accepted = window.__omarchyPlayApiTrack('soundcloud:tracks:7', 1);
+process.stdout.write(JSON.stringify({{ accepted, paused: media.paused }}), () => process.exit(0));
+"""
+        _completed, result = self.run_node(harness)
+
+        self.assertEqual(result, {"accepted": True, "paused": True})
+
+    def test_silent_or_blocked_web_media_does_not_take_over(self):
+        app = load_module()
+        harness = self.HARNESS_PRELUDE + self.FAKE_MEDIA + f"""
+eval({json.dumps(app.api_request_capture_script())});
+const muted = new FakeMedia();
+muted.muted = true;
+muted.play();
+const blocked = new FakeMedia();
+blocked.blocked = true;
+blocked.play().catch(() => {{}});
+setImmediate(() => process.stdout.write(JSON.stringify({{
+  playing: window.__omarchyPagePlaying(), events: playback
+}})));
+"""
+        _completed, result = self.run_node(harness)
+
+        self.assertEqual(result, {"playing": False, "events": []})
+
+    def test_many_idle_media_elements_do_not_hide_the_playing_one(self):
+        app = load_module()
+        harness = self.HARNESS_PRELUDE + self.FAKE_MEDIA + f"""
+eval({json.dumps(app.api_request_capture_script())});
+const playing = new FakeMedia();
+playing.play();
+for (let index = 0; index < 40; index++) {{
+  const idle = new FakeMedia();
+  idle.play();
+  idle.pause();
+}}
+process.stdout.write(JSON.stringify(window.__omarchyPagePlaying()));
+"""
+        _completed, result = self.run_node(harness)
+
+        self.assertTrue(result)
+
+    def test_search_keeps_its_api_context_after_an_anonymous_xhr(self):
+        app = load_module()
+        harness = self.HARNESS_PRELUDE + self.FAKE_MEDIA + f"""
+window.fetch = async (input) => {{
+  calls.push(String(input.url || input));
+  return new Response(JSON.stringify({{ collection: [] }}), {{ status: 200 }});
+}};
+eval({json.dumps(app.api_request_capture_script())});
+const send = (url) => {{
+  const request = new XMLHttpRequest();
+  request.open('GET', url);
+  request.send();
+}};
+send('https://api-v2.soundcloud.com/me?client_id=public-test');
+send('https://api-v2.soundcloud.com/anonymous');
+window.__omarchySearch('found').then(() => {{
+  process.stdout.write(JSON.stringify(calls), () => process.exit(0));
+}});
+"""
+        _completed, result = self.run_node(harness)
+
+        self.assertIn("client_id=public-test", result[0])
+
+    def test_a_track_can_be_resolved_before_home_or_feed_has_loaded(self):
+        app = load_module()
+        harness = self.HARNESS_PRELUDE + self.FAKE_MEDIA + f"""
+window.fetch = async (input) => {{
+  calls.push(String(input.url || input));
+  return new Response(JSON.stringify([]), {{ status: 200 }});
+}};
+eval({json.dumps(app.api_request_capture_script())});
+window.fetch('https://api-v2.soundcloud.com/me?client_id=public-test');
+window.__omarchyPlayApiTrack('soundcloud:tracks:7', 1);
+setImmediate(() => process.stdout.write(JSON.stringify(calls), () => process.exit(0)));
+"""
+        _completed, result = self.run_node(harness)
+
+        self.assertIn("https://api-v2.soundcloud.com/tracks?ids=7&client_id=public-test", result)
+
+    def test_a_stalled_search_ends_with_an_error(self):
+        app = load_module()
+        harness = self.HARNESS_PRELUDE + self.FAKE_MEDIA + f"""
+AbortSignal.timeout = () => AbortSignal.abort();
+window.fetch = (input, init) => String(input).includes('/search/')
+  ? new Promise((_resolve, reject) => {{ if (init.signal && init.signal.aborted) reject(init.signal.reason); }})
+  : Promise.resolve(new Response('{{}}', {{ status: 200 }}));
+eval({json.dumps(app.api_request_capture_script())});
+let outcome = 'still waiting';
+window.fetch('https://api-v2.soundcloud.com/me?client_id=public-test');
+window.__omarchySearch('found').then((value) => {{ outcome = JSON.parse(value).error; }});
+setImmediate(() => process.stdout.write(JSON.stringify(outcome)));
+"""
+        _completed, result = self.run_node(harness)
+
+        self.assertEqual(result, "SoundCloud search failed")
 
     def test_pause_page_script_is_safe_before_the_page_hooks_load(self):
         app = load_module()
@@ -2254,3 +2354,171 @@ process.stdout.write(JSON.stringify({{ idle, playing, paused, after: window.__om
         harness = f"global.window = global; process.stdout.write(JSON.stringify(eval({json.dumps(script)})));"
         _completed, result = self.run_node(harness)
         self.assertTrue(result)
+
+
+class PlayerHandoffTest(unittest.TestCase):
+    """Drives the real application object with GTK, WebKit and GStreamer faked."""
+
+    TRACK = {
+        "playbackId": "soundcloud:tracks:7", "title": "Bar track", "artist": "A",
+        "url": "https://soundcloud.com/a/bar-track", "artUrl": "", "playCount": 0, "durationMs": 1000,
+    }
+
+    def setUp(self):
+        self.app_module = load_module()
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        glib = mock.MagicMock()
+        glib.idle_add.side_effect = lambda callback, *args: callback(*args)
+        gtk = mock.MagicMock()
+        gtk.Application = type("Application", (), {"__init__": lambda self, **_options: None})
+        gst = mock.MagicMock()
+        for patcher in (
+            mock.patch.object(self.app_module, "_load_gi", return_value=(
+                mock.MagicMock(), glib, gst, gtk, mock.MagicMock(), mock.MagicMock())),
+            mock.patch.object(self.app_module, "profile_paths", return_value=self.app_module.ProfilePaths(
+                root / "data", root / "cache", root / "cookies.sqlite")),
+            mock.patch.object(self.app_module, "runtime_socket_path", return_value=root / "run/control.sock"),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.gst = gst
+        self.app = self.app_module.build_application()
+        self.addCleanup(self.app.playback.close)
+        self.page_playing = False
+        self.scripts = []
+        self.responses = []
+        self.app._evaluate = self.evaluate
+        self.app._respond = lambda _connection, _id, payload, **_options: self.responses.append(payload)
+        self.app.playback_tracks = {"soundcloud:tracks:7": self.TRACK}
+
+    def evaluate(self, script, callback):
+        self.scripts.append(script)
+        if script == self.app_module.status_script():
+            callback({"pagePlaying": self.page_playing})
+            return
+        if script == self.app_module.command_script("pause-page"):
+            self.page_playing = False
+        elif script == self.app_module.command_script("play-pause"):
+            self.page_playing = True
+        callback(True)
+
+    def page_message(self, payload):
+        message = mock.Mock()
+        message.get_js_value.return_value.to_json.return_value = json.dumps(json.dumps(payload))
+        self.app._playback_message_received(None, message)
+
+    def select_track(self):
+        self.app._handle_command("play:soundcloud:tracks:7", None, 1)
+
+    def stream_resolved(self, request_id):
+        self.page_message({
+            "ok": True, "requestId": request_id, "streamUrl": "https://cf-media.sndcdn.com/a.mp3",
+            "protocol": "progressive", "mimeType": "audio/mpeg", "track": self.TRACK, "waveform": [],
+        })
+
+    def web_player_starts(self):
+        self.page_playing = True
+        self.page_message({"event": "page-play"})
+
+    def test_a_resolved_track_starts_the_bar_player(self):
+        self.select_track()
+        self.stream_resolved(self.app.selection_generation)
+
+        self.assertTrue(self.app.playback.active)
+
+    def test_a_stream_that_resolves_after_the_timeout_is_ignored(self):
+        self.select_track()
+        request_id = self.app.selection_generation
+        self.app._resolution_timed_out(request_id)
+        self.stream_resolved(request_id)
+
+        self.assertFalse(self.app.playback.active)
+        self.assertEqual(self.app.playback.state, "error")
+
+    def test_web_player_cancels_a_track_that_is_still_resolving(self):
+        self.select_track()
+        request_id = self.app.selection_generation
+        self.web_player_starts()
+        self.stream_resolved(request_id)
+
+        self.assertFalse(self.app.playback.active)
+
+    def test_web_player_stops_a_track_that_is_still_buffering(self):
+        self.select_track()
+        self.stream_resolved(self.app.selection_generation)
+        pipeline = self.app.playback.current
+        self.web_player_starts()
+
+        pipeline.set_state.assert_called_with(self.gst.State.NULL)
+        self.assertFalse(self.app.playback.active)
+
+    def test_play_pause_resumes_the_web_player_it_paused(self):
+        self.select_track()
+        self.stream_resolved(self.app.selection_generation)
+        self.web_player_starts()
+
+        self.app._handle_command("play-pause", None, 2)
+        self.assertFalse(self.page_playing)
+        self.app._handle_command("play-pause", None, 3)
+
+        self.assertTrue(self.page_playing)
+        self.assertFalse(self.app.playback.active)
+
+    def test_play_pause_cancels_a_resolving_track_without_starting_the_web_player(self):
+        self.select_track()
+        self.app._handle_command("play-pause", None, 2)
+
+        self.assertFalse(self.page_playing)
+        self.assertEqual(self.app.playback.state, "idle")
+
+    def test_closing_the_window_pauses_only_the_web_player(self):
+        self.select_track()
+        self.stream_resolved(self.app.selection_generation)
+        self.app.window = mock.Mock()
+        self.page_playing = True
+
+        self.app._hide_window()
+
+        self.assertFalse(self.page_playing)
+        self.assertTrue(self.app.playback.active)
+
+    def finish_search(self, finished, track_ids):
+        webview = mock.Mock()
+        value = webview.call_async_javascript_function_finish.return_value
+        value.to_string.return_value = json.dumps({"tracks": [
+            {**self.TRACK, "playbackId": f"soundcloud:tracks:{track_id}"} for track_id in track_ids
+        ]})
+        finished(webview, None, None)
+
+    def start_search(self, query):
+        self.app._handle_command(f"search:{query}", None, 1)
+        return self.app.webview.call_async_javascript_function.call_args.args[6]
+
+    def test_searching_keeps_the_visible_lists_playable(self):
+        self.app.webview = mock.Mock()
+        self.app.webview.get_uri.return_value = "https://soundcloud.com/discover"
+        for round_number in range(8):
+            first = 1000 + round_number * 50
+            self.finish_search(self.start_search("daft punk"), range(first, first + 50))
+
+        self.select_track()
+
+        self.assertEqual(self.app.playback.state, "resolving")
+
+    def test_a_slow_older_search_does_not_replace_newer_results(self):
+        self.app.webview = mock.Mock()
+        self.app.webview.get_uri.return_value = "https://soundcloud.com/discover"
+        older = self.start_search("first")
+        newer = self.start_search("second")
+        self.finish_search(newer, [22])
+        self.finish_search(older, [11])
+
+        self.app._handle_command("play:soundcloud:tracks:22", None, 3)
+
+        self.assertEqual(self.app.playback.state, "resolving")
+
+
+if __name__ == "__main__":
+    unittest.main()

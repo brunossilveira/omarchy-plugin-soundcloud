@@ -2,7 +2,8 @@
 """Hidden SoundCloud session/playback backend for an Omarchy bar plugin.
 
 The only normal window is the one-time sign-in surface. Closing it hides the
-WebKit view while preserving the session and audio. The bar talks to this
+WebKit view and pauses SoundCloud's web player; the session and the local
+player's audio carry on. The bar talks to this
 process over a user-only Unix socket.
 """
 
@@ -811,6 +812,10 @@ def api_request_capture_script() -> str:
       // Any authenticated api-v2 request the frontend makes; search only needs
       // its client id and authorization, not a Home/Feed route.
       let latestApiContext = null;
+      const rememberApiContext = (context) => {
+        if (context.headers.has('authorization') || new URL(context.requestUrl).searchParams.has('client_id'))
+          latestApiContext = context;
+      };
       const isApiV2 = (input) => {
         try {
           const request = input instanceof Request ? input : null;
@@ -1162,18 +1167,17 @@ def api_request_capture_script() -> str:
         if (!/^soundcloud:tracks:[0-9]+$/.test(target)
             || !Number.isSafeInteger(requestId) || requestId < 0) return false;
         const generation = ++playbackGeneration;
-        const pageAudio = document.querySelector('audio');
-        if (pageAudio && !pageAudio.paused) pageAudio.pause();
+        window.__omarchyPausePage();
         const loadItem = async () => {
           let item = playbackTracks.get(target);
           if (item) return item;
           const waitDeadline = Date.now() + 30000;
-          while (!latestRequestContext && Date.now() < waitDeadline) {
+          while (!latestRequestContext && !latestApiContext && Date.now() < waitDeadline) {
             if (generation !== playbackGeneration) throw new Error('selection superseded');
             await new Promise((resolve) => setTimeout(resolve, 25));
           }
           const id = target.substring('soundcloud:tracks:'.length);
-          const context = latestRequestContext;
+          const context = latestRequestContext || latestApiContext;
           if (!context) throw new Error('track context unavailable');
           const request = new URL(context.requestUrl);
           if (request.protocol !== 'https:' || request.hostname !== 'api-v2.soundcloud.com'
@@ -1269,11 +1273,7 @@ def api_request_capture_script() -> str:
         const context = path ? requestContext(input, init) : null;
         const routeGeneration = path ? nextRouteGeneration(path) : 0;
         if (context) latestRequestContext = context;
-        else if (isApiV2(input)) {
-          const apiContext = requestContext(input, init);
-          if (apiContext.headers.has('authorization') || new URL(apiContext.requestUrl).searchParams.has('client_id'))
-            latestApiContext = apiContext;
-        }
+        else if (isApiV2(input)) rememberApiContext(requestContext(input, init));
         markLoading(path);
         return originalFetch(input, init).then((response) => {
           if (path && response.ok) {
@@ -1327,7 +1327,7 @@ def api_request_capture_script() -> str:
         const path = context.path;
         const routeGeneration = path ? nextRouteGeneration(path) : 0;
         if (path) latestRequestContext = context;
-        else if (context.api) latestApiContext = context;
+        else if (context.api) rememberApiContext(context);
         markLoading(path);
         if (path) this.addEventListener('load', function() {
           if (this.status >= 200 && this.status < 300
@@ -1388,17 +1388,22 @@ def api_request_capture_script() -> str:
       // Track SoundCloud's own web player so the backend can keep only one
       // player audible and pause the page when its window closes.
       const pageMedia = new Set();
+      const isAudible = (item) => !item.paused && !item.ended && !item.muted;
       if (typeof HTMLMediaElement !== 'undefined' && HTMLMediaElement.prototype
           && typeof HTMLMediaElement.prototype.play === 'function') {
         const originalPlay = HTMLMediaElement.prototype.play;
         HTMLMediaElement.prototype.play = function() {
-          try {
-            if (pageMedia.size >= 16 && !pageMedia.has(this)) pageMedia.clear();
-            pageMedia.add(this);
-            window.webkit.messageHandlers.omarchyPlayback.postMessage(
+          if (pageMedia.size >= 16) {
+            for (const item of pageMedia) if (!isAudible(item)) pageMedia.delete(item);
+          }
+          pageMedia.delete(this);
+          pageMedia.add(this);
+          const started = originalPlay.apply(this, arguments);
+          Promise.resolve(started).then(() => {
+            if (isAudible(this)) window.webkit.messageHandlers.omarchyPlayback.postMessage(
               JSON.stringify({ event: 'page-play' }));
-          } catch (_) {}
-          return originalPlay.apply(this, arguments);
+          }).catch(() => {});
+          return started;
         };
       }
       const pageMediaElements = () => {
@@ -1410,7 +1415,7 @@ def api_request_capture_script() -> str:
       };
       window.__omarchyPagePlaying = function() {
         for (const item of pageMediaElements()) {
-          try { if (!item.paused && !item.ended) return true; } catch (_) {}
+          if (isAudible(item)) return true;
         }
         return false;
       };
@@ -1418,17 +1423,15 @@ def api_request_capture_script() -> str:
       window.__omarchyPageMediaState = function() {
         let chosen = null;
         for (const item of pageMediaElements()) {
-          try {
-            if (!item.paused && !item.ended) { chosen = item; break; }
-            chosen = item;
-          } catch (_) {}
+          chosen = item;
+          if (isAudible(item)) break;
         }
         if (!chosen) return { present: false, playing: false, duration: 0, position: 0 };
         const duration = Number(chosen.duration);
         const position = Number(chosen.currentTime);
         return {
           present: true,
-          playing: !chosen.paused && !chosen.ended,
+          playing: isAudible(chosen),
           duration: Number.isFinite(duration) && duration > 0 ? duration : 0,
           position: Number.isFinite(position) && position > 0 ? position : 0
         };
@@ -1440,7 +1443,7 @@ def api_request_capture_script() -> str:
           if (control) control.click();
         } catch (_) {}
         for (const item of pageMediaElements()) {
-          try { if (!item.paused) item.pause(); } catch (_) {}
+          if (isAudible(item)) item.pause();
         }
         return true;
       };
@@ -1463,7 +1466,8 @@ def api_request_capture_script() -> str:
           if (clientId) request.searchParams.set('client_id', clientId);
           const response = await originalFetch(request.href, {
             method: 'GET', headers: context.headers, credentials: context.credentials,
-            cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer'
+            cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer',
+            signal: AbortSignal.timeout(10000)
           });
           if (!response.ok)
             return JSON.stringify({ tracks: [], error: 'SoundCloud search failed (HTTP ' + response.status + ')' });
@@ -1567,7 +1571,7 @@ def status_script() -> str:
         const match = background.match(/url\(["']?(.*?)["']?\)/);
         if (match) { artUrl = match[1].slice(0, 2048); break; }
       }
-      const pagePlaying = (!!audio && !audio.paused) || hooked.playing === true;
+      const pagePlaying = (!!audio && !audio.paused && !audio.muted) || hooked.playing === true;
       return {
         playerPresent,
         pagePlaying,
@@ -2055,14 +2059,14 @@ if (typeof window.__omarchySearch !== 'function')
   return JSON.stringify({ tracks: [], error: 'SoundCloud is still loading' });
 return await window.__omarchySearch(query);
 """
-MAX_SEARCH_QUERY_BYTES = 200
+MAX_SEARCH_QUERY_CHARACTERS = 200
 
 
 def search_query_from_command(command: str) -> str | None:
     if not command.startswith("search:"):
         return None
     query = command.removeprefix("search:").strip()
-    if (not query or len(query.encode("utf-8")) > MAX_SEARCH_QUERY_BYTES
+    if (not query or len(query) > MAX_SEARCH_QUERY_CHARACTERS
             or any(ord(character) < 32 or ord(character) == 127 for character in query)):
         return None
     return query
@@ -2639,11 +2643,6 @@ class GstPlayback:
         target = self.Gst.State.PAUSED if self.playing else self.Gst.State.PLAYING
         return self.current.set_state(target) != self.Gst.StateChangeReturn.FAILURE
 
-    def pause(self) -> bool:
-        if not self.active or self.current is None:
-            return False
-        return self.current.set_state(self.Gst.State.PAUSED) != self.Gst.StateChangeReturn.FAILURE
-
     def seek(self, ratio: float) -> bool:
         if not self.active:
             return False
@@ -2996,6 +2995,8 @@ def build_application(show_on_start: bool = False):
                 for track in tracks
                 if is_playback_id(track.get("playbackId"))
             }
+            self.search_tracks = {}
+            self.search_generation = 0
             self.selection_generation = 0
             # True while SoundCloud's own web player (inside the WebKit view) is audible.
             self.page_playing = False
@@ -3184,9 +3185,10 @@ def build_application(show_on_start: bool = False):
                     return
                 if payload.get("event") == "page-play":
                     # The web player started: it wins, so only one player is audible.
+                    # Stopping also drops a track that is still loading, and leaves
+                    # the web player as the one play/pause resumes.
                     self.page_playing = True
-                    if self.playback.playing:
-                        self.playback.pause()
+                    self._abandon_selection()
                     GLib.timeout_add(150, self._publish_status_once)
                     return
                 request_id = payload.get("requestId")
@@ -3435,11 +3437,14 @@ def build_application(show_on_start: bool = False):
             self._evaluate(status_script(), finished)
             return True
 
+        def _abandon_selection(self, error=""):
+            self.selection_generation = (self.selection_generation + 1) % (2**31)
+            self.playback.stop(error)
+
         def _resolution_timed_out(self, generation):
             if (generation == self.selection_generation
                     and self.playback.state == "resolving"):
-                self.selection_generation += 1
-                self.playback.stop("SoundCloud took too long to resolve this track")
+                self._abandon_selection("SoundCloud took too long to resolve this track")
             return False
 
         def _respond(self, connection, request_id, payload, publish_status=False):
@@ -3580,9 +3585,10 @@ def build_application(show_on_start: bool = False):
                         publish_status=True,
                     )
                     if page_playing:
-                        if self.playback.playing:
-                            self.playback.pause()
                         self._evaluate(command_script("pause-page"), respond)
+                    elif self.playback.state == "resolving":
+                        self._abandon_selection()
+                        respond(True)
                     elif self.playback.active:
                         respond(self.playback.toggle())
                     else:
@@ -3633,7 +3639,7 @@ def build_application(show_on_start: bool = False):
                             ),
                         )
             elif (playback_id := playback_id_from_command(command)) is not None:
-                metadata = self.playback_tracks.get(playback_id)
+                metadata = self.playback_tracks.get(playback_id) or self.search_tracks.get(playback_id)
                 if metadata is None:
                     self._respond(
                         connection,
@@ -3702,6 +3708,9 @@ def build_application(show_on_start: bool = False):
             return False
 
         def _search_tracks(self, query, connection, request_id):
+            self.search_generation += 1
+            generation = self.search_generation
+
             def failed(error):
                 self._respond(connection, request_id, {
                     "ok": False, "running": True, "query": query, "tracks": [], "error": error,
@@ -3725,12 +3734,12 @@ def build_application(show_on_start: bool = False):
                 if validated is None:
                     failed("SoundCloud returned invalid search results")
                     return
-                for track in validated["tracks"]:
-                    playback_id = track.get("playbackId")
-                    if is_playback_id(playback_id):
-                        self.playback_tracks[playback_id] = track
-                while len(self.playback_tracks) > MAX_TRACKS * 3:
-                    self.playback_tracks.pop(next(iter(self.playback_tracks)))
+                if generation == self.search_generation:
+                    self.search_tracks = {
+                        track["playbackId"]: track
+                        for track in validated["tracks"]
+                        if is_playback_id(track["playbackId"])
+                    }
                 result = self._secure_tracks(validated) or {"tracks": []}
                 error = _bounded_string(payload.get("error", ""), 128) or ""
                 self._respond(connection, request_id, {

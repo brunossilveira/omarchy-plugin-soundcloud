@@ -18,8 +18,9 @@ without official SoundCloud API credentials.
 - Heart button to like or unlike the current track on your SoundCloud account
 - Home and Feed tabs that load more tracks as you scroll
 - Search tab: type a query and press Enter to search SoundCloud tracks
-- Only one player is ever audible: starting SoundCloud's web player pauses the bar's
-  player and vice versa, and closing the SoundCloud window pauses the web player
+- One player at a time: starting SoundCloud's web player stops the bar's player,
+  playing a track from the popup pauses the web player, and closing the SoundCloud
+  window pauses the web player
 - Persistent SoundCloud login session
 - Local audio playback through GStreamer
 
@@ -68,8 +69,9 @@ omarchy-shell shell toggle brunosilveira.soundcloud
 4. Sign in inside the SoundCloud window.
 5. Close the window after the account page loads.
 
-You only need to sign in once. Closing the window hides it; the playback backend
-keeps running.
+You only need to sign in once. Closing the window hides it and pauses
+SoundCloud's web player; the playback backend and the bar's own player keep
+running. Google, Apple, and Facebook sign-in open in a separate window.
 
 ## Bar settings
 
@@ -89,7 +91,8 @@ The title and buttons only show on horizontal bars.
 - Mouse wheel: previous/next
 - Popup: artwork, metadata, playback controls, and a seekable waveform
 - Home, Feed, and Search tabs: click a track to play it
-- Bar buttons: previous, play/pause, next, and like for the loaded track
+- Bar buttons: previous, play/pause, next, and like for the loaded track. Like shows
+  only for tracks played from the popup
 
 ## Troubleshooting
 
@@ -143,9 +146,9 @@ local GStreamer player. These private API schemas can change without notice.
 ## How it works
 
 A hidden, sandboxed WebKitGTK view stays signed in to soundcloud.com. The backend
-reads the SoundCloud web app's own API responses to build the Home and Feed lists
-and to resolve stream URLs, then plays the audio locally with GStreamer. The bar
-widget talks to the backend over a private Unix socket.
+reads the SoundCloud web app's own API responses to build the Home and Feed lists,
+to search, and to resolve stream URLs, then plays the audio locally with
+GStreamer. The bar widget talks to the backend over a private Unix socket.
 
 - The backend (`soundcloud_app.py`) starts only when you interact with the widget.
   When the shell starts, the widget only looks for a running backend, so playback
@@ -155,12 +158,14 @@ widget talks to the backend over a private Unix socket.
 - Home and Feed are built from the SoundCloud page's own API responses and
   paginated through SoundCloud's API cursors. Each list keeps at most 100 tracks
   and is cached so the popup has content right after a restart.
+- Search asks for up to 40 tracks. Results are not cached and clear when the
+  backend restarts.
 - Selecting a track resolves it to a short-lived stream URL inside the WebKit view.
   The backend then plays it with GStreamer, directly for progressive streams and
   through a bounded segment fetcher for HLS. A track that does not resolve within
   15 seconds shows an error.
-- Play/pause and seek control GStreamer when it is playing. Otherwise they, and
-  previous/next, control SoundCloud's own web player.
+- Play/pause and seek control whichever player holds the current track. Previous
+  and next always stop GStreamer and control SoundCloud's own web player.
 - On Hyprland the backend sets `WEBKIT_DISABLE_DMABUF_RENDERER=1` to avoid
   WebKitGTK rendering crashes.
 
