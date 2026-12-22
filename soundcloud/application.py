@@ -6,6 +6,7 @@ import json
 import math
 import os
 import pwd
+import secrets
 import threading
 import time
 from collections import OrderedDict
@@ -187,6 +188,9 @@ def build_application(show_on_start: bool = False):
                 for track in tracks
                 if is_playback_id(track.get("playbackId"))
             }
+            # Sign-in popups share the main view's message handlers, so messages
+            # from provider pages are told apart by this key.
+            self.page_message_key = secrets.token_hex(16)
             self.selection_generation = 0
             # True while SoundCloud's own web player (inside the WebKit view) is audible.
             self.page_playing = False
@@ -300,7 +304,7 @@ def build_application(show_on_start: bool = False):
                 self._playback_message_received,
             )
             content_manager.add_script(WebKit2.UserScript.new(
-                api_request_capture_script(),
+                api_request_capture_script(self.page_message_key),
                 WebKit2.UserContentInjectedFrames.TOP_FRAME,
                 WebKit2.UserScriptInjectionTime.START,
                 ["https://soundcloud.com/*"],
@@ -347,7 +351,7 @@ def build_application(show_on_start: bool = False):
                 if not isinstance(raw, str) or len(raw.encode("utf-8")) > MAX_RESPONSE_BYTES:
                     return
                 payload = json.loads(raw)
-                if not isinstance(payload, dict):
+                if not isinstance(payload, dict) or payload.get("key") != self.page_message_key:
                     return
                 source = payload.get("source")
                 if source not in {"home", "feed"}:
@@ -417,7 +421,7 @@ def build_application(show_on_start: bool = False):
                 if not isinstance(raw, str) or len(raw.encode("utf-8")) > 32768:
                     return
                 payload = json.loads(raw)
-                if not isinstance(payload, dict):
+                if not isinstance(payload, dict) or payload.get("key") != self.page_message_key:
                     return
                 if payload.get("event") == "page-play":
                     # The web player started: it wins, so only one player is audible.
@@ -508,7 +512,9 @@ def build_application(show_on_start: bool = False):
             try:
                 cookies = manager.get_all_cookies_finish(result)
                 records = []
-                for cookie in cookies[:MAX_COOKIES]:
+                for cookie in cookies:
+                    if len(records) == MAX_COOKIES:
+                        break
                     domain = cookie.get_domain() or ""
                     normalized = domain.lower().lstrip(".").rstrip(".")
                     if normalized != "soundcloud.com" and not normalized.endswith(".soundcloud.com"):

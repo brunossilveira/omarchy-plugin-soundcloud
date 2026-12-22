@@ -62,9 +62,7 @@ def is_sign_in_provider_uri(uri: str) -> bool:
         or port not in (None, 443)
     ):
         return False
-    host = parsed.hostname.lower().rstrip(".")
-    # Google bounces through its country domains to set cookies.
-    return host in SIGN_IN_PROVIDER_HOSTS or re.fullmatch(r"accounts\.google(\.com?)?\.[a-z]{2,3}", host) is not None
+    return parsed.hostname.lower().rstrip(".") in SIGN_IN_PROVIDER_HOSTS
 
 def is_playback_id(value: object) -> bool:
     return isinstance(value, str) and re.fullmatch(r"soundcloud:tracks:[1-9][0-9]*", value) is not None

@@ -274,6 +274,11 @@ class UriPolicyTest(unittest.TestCase):
         self.assertFalse(app.is_sign_in_provider_uri("https://accounts.google.com.example.org/"))
         self.assertFalse(app.is_sign_in_provider_uri("https://user@accounts.google.com/"))
         self.assertFalse(app.is_sign_in_provider_uri("https://evil.google.com/"))
+        for not_google in ("accounts.google.co.com", "accounts.google.com.de", "accounts.google.xyz"):
+            self.assertFalse(app.is_sign_in_provider_uri(f"https://{not_google}/"), not_google)
+        self.assertTrue(app.is_sign_in_provider_uri("https://accounts.google.de/accounts/SetSID"))
+        self.assertTrue(app.is_sign_in_provider_uri("https://accounts.google.com.br/accounts/SetSID"))
+        self.assertFalse(app.is_sign_in_provider_uri("https://accounts.google.xyz/"))
 
 
 class GraphicsWorkaroundTest(unittest.TestCase):
@@ -901,7 +906,7 @@ eval({json.dumps(capture_script)});
         self.assertIn("url.username || url.password", capture_script)
         self.assertIn("const context = path ? requestContext(input, init) : null", capture_script)
         self.assertIn(
-            "JSON.stringify({ source, tracks, reset, hasMore, addedCount })",
+            "JSON.stringify({ key, source, tracks, reset, hasMore, addedCount })",
             capture_script,
         )
         self.assertNotIn("console.", capture_script)
@@ -2284,7 +2289,7 @@ window.fetch = async (input) => {
     def test_muted_web_media_does_not_take_over(self):
         app = load_module()
         _completed, result = self.run_node(self.HARNESS_PRELUDE + self.FAKE_MEDIA + f"""
-eval({json.dumps(app.api_request_capture_script())});
+eval({json.dumps(app.api_request_capture_script("k"))});
 const muted = new FakeMedia();
 muted.muted = true;
 muted.play();
@@ -2293,6 +2298,15 @@ setImmediate(() => process.stdout.write(JSON.stringify({{
 }})));
 """)
         self.assertEqual(result, {"playing": False, "events": []})
+
+    def test_page_hooks_sign_their_messages(self):
+        app = load_module()
+        _completed, result = self.run_node(self.HARNESS_PRELUDE + self.FAKE_MEDIA + f"""
+eval({json.dumps(app.api_request_capture_script("secret"))});
+new FakeMedia().play();
+setImmediate(() => process.stdout.write(JSON.stringify(playback)));
+""")
+        self.assertEqual(result, [{"key": "secret", "event": "page-play"}])
 
     def test_signed_in_api_context_survives_weaker_requests(self):
         app = load_module()
@@ -2861,7 +2875,7 @@ class ApplicationTest(unittest.TestCase):
     def resolve_track(self, **reply):
         message = mock.Mock()
         payload = json.dumps({
-            "requestId": self.app.selection_generation, **reply})
+            "key": self.app.page_message_key, "requestId": self.app.selection_generation, **reply})
         message.get_js_value.return_value.to_json.return_value = json.dumps(payload)
         self.app._playback_message_received(None, message)
         self.pump()
@@ -2877,7 +2891,7 @@ class ApplicationTest(unittest.TestCase):
     def page_starts_playing(self):
         message = mock.Mock()
         message.get_js_value.return_value.to_json.return_value = json.dumps(json.dumps(
-            {"event": "page-play"}))
+            {"key": self.app.page_message_key, "event": "page-play"}))
         self.app._playback_message_received(None, message)
         self.pump()
 
@@ -3193,6 +3207,30 @@ class ApplicationTest(unittest.TestCase):
                 mock.patch.object(media.time, "monotonic", side_effect=lambda: clock[0]):
             playback._feed_hls(playback.generation, source, "https://cf-hls-media.sndcdn.com/a.m3u8")
         self.assertEqual(source.emit.call_args.args, ("end-of-stream",))
+
+    def test_messages_from_other_pages_are_ignored(self):
+        self.play_from_likes(1)
+        self.start_audio(1)
+        forged = mock.Mock()
+        forged.get_js_value.return_value.to_json.return_value = json.dumps(json.dumps(
+            {"key": "", "event": "page-play", "source": "home", "reset": True, "tracks": [self.track(9)]}))
+        self.app._playback_message_received(None, forged)
+        self.app._tracks_message_received(None, forged)
+        self.assertFalse(self.app.page_playing)
+        self.assertEqual(self.app.track_cache, {})
+
+    def test_provider_cookies_do_not_crowd_out_the_soundcloud_session(self):
+        def cookie(domain):
+            return mock.Mock(
+                get_domain=lambda: domain, get_name=lambda: "session", get_value=lambda: "value",
+                get_path=lambda: "/", get_expires=lambda: None)
+
+        manager = mock.Mock()
+        manager.get_all_cookies_finish.return_value = (
+            [cookie(".google.com")] * self.backend.MAX_COOKIES + [cookie(".soundcloud.com")])
+        with mock.patch.object(self.backend.CookieStore, "save") as save:
+            self.app._cookies_collected(manager, None, None)
+        self.assertEqual([record["domain"] for record in save.call_args.args[0]], [".soundcloud.com"])
 
     def test_browsing_other_lists_keeps_home_rows_playable(self):
         self.app.track_cache = {"home": [self.track(1)]}

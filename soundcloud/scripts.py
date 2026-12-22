@@ -35,8 +35,10 @@ def api_tracks_script(source: str) -> str | None:
       }};
     }})()"""
 
-def api_request_capture_script() -> str:
+def api_request_capture_script(message_key: str = "") -> str:
+    """Page hooks. The backend ignores messages that do not carry message_key."""
     return r"""(() => {
+      const key = MESSAGE_KEY;
       const allowedPaths = new Set(['/stream', '/mixed-selections']);
       const cache = window.__omarchyApiTrackLists || Object.create(null);
       window.__omarchyApiTrackLists = cache;
@@ -277,6 +279,7 @@ def api_request_capture_script() -> str:
           current.error = String(error || '').slice(0, 128);
         }
         window.webkit.messageHandlers.omarchyTracks.postMessage(JSON.stringify({
+          key,
           source,
           tracks: [],
           reset: false,
@@ -343,7 +346,7 @@ def api_request_capture_script() -> str:
             error: ''
           };
           window.webkit.messageHandlers.omarchyTracks.postMessage(
-            JSON.stringify({ source, tracks, reset, hasMore, addedCount })
+            JSON.stringify({ key, source, tracks, reset, hasMore, addedCount })
           );
         } catch (_) {
           if (context.requestUrl) {
@@ -495,6 +498,7 @@ def api_request_capture_script() -> str:
             clearTimeout(timer);
             if (generation !== playbackGeneration) return;
             window.webkit.messageHandlers.omarchyPlayback.postMessage(JSON.stringify({
+              key,
               ok: true,
               requestId,
               streamUrl: stream.href,
@@ -509,6 +513,7 @@ def api_request_capture_script() -> str:
           const message = String(error && error.message || '');
           const detail = /^HTTP [0-9]{3}$/.test(message) ? ' (' + message + ')' : '';
           window.webkit.messageHandlers.omarchyPlayback.postMessage(JSON.stringify({
+            key,
             ok: false,
             requestId,
             unavailable: /^(track unavailable|invalid stream (URL|response)|HTTP (403|404|410|451))$/.test(message),
@@ -653,7 +658,7 @@ def api_request_capture_script() -> str:
           // A blocked or aborted play() never becomes audible.
           Promise.resolve(started).then(() => {
             if (isAudible(this)) window.webkit.messageHandlers.omarchyPlayback.postMessage(
-              JSON.stringify({ event: 'page-play' }));
+              JSON.stringify({ key, event: 'page-play' }));
           }).catch(() => {});
           return started;
         };
@@ -919,7 +924,7 @@ def api_request_capture_script() -> str:
           return JSON.stringify({ tracks: [], error: failure(error) });
         }
       };
-    })()"""
+    })()""".replace("MESSAGE_KEY", json.dumps(message_key), 1)
 
 def api_observation_script() -> str:
     return r"""(() => {
