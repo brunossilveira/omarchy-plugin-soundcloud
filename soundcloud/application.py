@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import pwd
 import threading
@@ -56,10 +57,9 @@ def build_application(show_on_start: bool = False):
             self.app = app
             self.connection = None
             self.registrations = []
-            self.properties: dict[str, tuple[str, object]] = {}
+            self.properties = mpris_player_properties({}, "", app.playback.volume)
             self.position = 0.0
             self.duration = 0.0
-            self.playing = False
             self.node = Gio.DBusNodeInfo.new_for_xml(MPRIS_XML)
             self.owner_id = Gio.bus_own_name(
                 Gio.BusType.SESSION, MPRIS_BUS_NAME, Gio.BusNameOwnerFlags.NONE,
@@ -82,9 +82,14 @@ def build_application(show_on_start: bool = False):
             return variant(*entry) if entry else None
 
         def _set(self, _connection, _sender, _path, interface, name, value):
-            if interface == MPRIS_PLAYER and name == "Volume":
-                self.app._run_internal(f"volume:{max(0.0, min(1.0, value.unpack())):.3f}")
+            if interface != MPRIS_PLAYER or name != "Volume" or not math.isfinite(value.unpack()):
+                return False
+            self.app._run_internal(f"volume:{max(0.0, min(1.0, value.unpack())):.3f}")
             return True
+
+        def _track_id(self):
+            _signature, metadata = self.properties.get("Metadata", ("", {}))
+            return metadata.get("mpris:trackid", ("o", ""))[1]
 
         def _seek_to(self, seconds):
             if self.duration > 0:
@@ -93,29 +98,38 @@ def build_application(show_on_start: bool = False):
         def _method(self, _connection, _sender, _path, interface, method, parameters, invocation):
             commands = {
                 "Raise": "show", "PlayPause": "play-pause", "Next": "next", "Previous": "previous",
+                "Play": "play", "Pause": "pause", "Stop": "pause",
             }
             if method in commands:
                 self.app._run_internal(commands[method])
-            elif method == "Play" and not self.playing:
-                self.app._run_internal("play-pause")
-            elif method in {"Pause", "Stop"} and self.playing:
-                self.app._run_internal("play-pause")
             elif method == "Seek":
-                self._seek_to(self.position + parameters.unpack()[0] / 1_000_000)
+                target = self.position + parameters.unpack()[0] / 1_000_000
+                if 0 < self.duration < target:
+                    self.app._run_internal("next")
+                else:
+                    self._seek_to(target)
             elif method == "SetPosition":
-                self._seek_to(parameters.unpack()[1] / 1_000_000)
+                track_id, position = parameters.unpack()
+                if track_id == self._track_id() and 0 <= position / 1_000_000 <= self.duration:
+                    self._seek_to(position / 1_000_000)
             invocation.return_value(None)
 
         def update(self, state, art_url, volume):
+            previous_position, previous_track = self.position, self._track_id()
             self.position = float(state.get("position") or 0)
             self.duration = float(state.get("duration") or 0)
-            self.playing = state.get("playing") is True
             properties = mpris_player_properties(state, art_url, volume)
             changed = {
                 name: entry for name, entry in properties.items()
                 if self.properties.get(name) != entry
             }
             self.properties = properties
+            jumped = abs(self.position - previous_position) > POSITION_JUMP_SECONDS
+            if jumped and self._track_id() == previous_track and self.connection is not None:
+                self.connection.emit_signal(
+                    None, MPRIS_PATH, MPRIS_PLAYER, "Seeked",
+                    GLib.Variant("(x)", (int(self.position * 1_000_000),)),
+                )
             if changed and self.connection is not None:
                 self.connection.emit_signal(
                     None, MPRIS_PATH, "org.freedesktop.DBus.Properties", "PropertiesChanged",
@@ -178,14 +192,22 @@ def build_application(show_on_start: bool = False):
             self.page_playing = False
             # True while the web player has a track loaded, playing or paused.
             self.page_media_present = False
+            # The player that controls act on; it stays current while paused.
+            self.current_player = "page"
             # Likes, search, and opened playlist/artist lists (Home/Feed live in track_cache).
             self.lists: dict[str, list[dict[str, object]]] = {}
+            # Newest request per list, so a slow older reply cannot replace it.
+            self.list_requests: dict[str, int] = {}
+            # The page forgets which tracks a listed mix holds when it reloads.
+            self.mix_track_ids: dict[int, list[int]] = {}
             # The list the current track was played from; next/previous walk it.
             self.queue: list[dict[str, object]] = []
             self.queue_index = -1
             self.queue_source = ""
             # Consecutive unavailable-track skips; resets when a track actually plays.
             self.consecutive_unavailable_skips = 0
+            # Direction the queue last moved, so Previous skips backwards.
+            self.skip_step = 1
             # Home/Feed answered from cache instead of reloading the page.
             self.cached_sources: set[str] = set()
             self.pending_seek = 0.0
@@ -325,7 +347,9 @@ def build_application(show_on_start: bool = False):
                 if not isinstance(raw, str) or len(raw.encode("utf-8")) > MAX_RESPONSE_BYTES:
                     return
                 payload = json.loads(raw)
-                source = payload.get("source") if isinstance(payload, dict) else None
+                if not isinstance(payload, dict):
+                    return
+                source = payload.get("source")
                 if source not in {"home", "feed"}:
                     return
                 page = validate_tracks_payload({"tracks": payload.get("tracks")})
@@ -398,7 +422,11 @@ def build_application(show_on_start: bool = False):
                 if payload.get("event") == "page-play":
                     # The web player started: it wins, so only one player is audible.
                     self.page_playing = True
-                    if self.playback.playing:
+                    self.current_player = "page"
+                    if self.playback.state == "resolving":
+                        self._stop_keeping_track()
+                    else:
+                        self._supersede_selection()
                         self.playback.pause()
                     GLib.timeout_add(150, self._publish_status_once)
                     return
@@ -407,21 +435,23 @@ def build_application(show_on_start: bool = False):
                         or request_id != self.selection_generation):
                     return
                 if payload.get("ok") is not True:
-                    self.playback.stop(
-                        _bounded_string(payload.get("error", ""), 128)
-                        or "SoundCloud could not resolve this track"
-                    )
+                    error = (_bounded_string(payload.get("error", ""), 128)
+                             or "SoundCloud could not resolve this track")
+                    if payload.get("unavailable") is True:
+                        self.playback.stop(error, track_unavailable=True)
+                    else:
+                        self._stop_keeping_track(error)
                     return
                 stream_uri = validate_stream_uri(payload.get("streamUrl"))
                 validated = validate_tracks_payload({"tracks": [payload.get("track")]})
                 validated_tracks = validated.get("tracks") if validated is not None else None
                 if (stream_uri is None or not isinstance(validated_tracks, list)
                         or len(validated_tracks) != 1):
-                    self.playback.stop("SoundCloud returned invalid stream details")
+                    self.playback.stop("SoundCloud returned invalid stream details", track_unavailable=True)
                     return
                 selected_track = validated_tracks[0]
                 if not isinstance(selected_track, dict):
-                    self.playback.stop("SoundCloud returned invalid track details")
+                    self.playback.stop("SoundCloud returned invalid track details", track_unavailable=True)
                     return
                 if selected_track.get("playbackId") != self.playback.metadata.get("playbackId"):
                     return
@@ -433,7 +463,7 @@ def build_application(show_on_start: bool = False):
                     protocol,
                     mime_type,
                 )
-                if not started:
+                if not started and not self.playback.error:
                     self.playback.error = "SoundCloud could not play this track"
                 self._publish_status_once()
             except (AttributeError, TypeError, ValueError, json.JSONDecodeError):
@@ -533,15 +563,45 @@ def build_application(show_on_start: bool = False):
                     return
             self.queue, self.queue_index, self.queue_source = [], -1, ""
 
+        def _known_track(self, playback_id):
+            if playback_id in self.playback_tracks:
+                return self.playback_tracks[playback_id]
+            return next((track for track in self.queue if track["playbackId"] == playback_id), None)
+
+        def _supersede_selection(self):
+            """Make replies to earlier resolve and related-track requests stale."""
+            self.selection_generation = (self.selection_generation + 1) % (2**31)
+
+        def _stop_keeping_track(self, error=""):
+            """Stop the bar's player but leave its track ready to resume."""
+            track, position = self.playback.metadata, self.pending_seek
+            self._supersede_selection()
+            self.playback.stop(error)
+            self.restored = {"track": track, "position": position}
+
+        def _page_is_current(self):
+            return self.page_playing or (self.current_player == "page" and self.page_media_present)
+
+        def _restored_is_current(self):
+            return bool(self.restored) and not self._page_is_current()
+
+        def _restart_track(self, done):
+            # MP3 over HLS plays through appsrc, which cannot seek.
+            if self.playback.seek(0.0):
+                done(True)
+            else:
+                self._start_track(self.playback.metadata["playbackId"], done)
+
         def _start_track(self, playback_id, done=None, resume_at=0.0):
             finish = done or (lambda _ok, _error: None)
-            metadata = self.playback_tracks.get(playback_id)
+            metadata = self._known_track(playback_id)
             if metadata is None:
                 finish(False, "SoundCloud track details are not ready")
                 return
             self.restored = None
+            self.current_player = "bar"
             self.pending_seek = max(0.0, float(resume_at))
-            self.selection_generation = (self.selection_generation + 1) % (2**31)
+            self._supersede_selection()
             generation = self.selection_generation
             self.playback.begin(metadata)
             self._publish_status_once()
@@ -550,14 +610,16 @@ def build_application(show_on_start: bool = False):
                 if generation != self.selection_generation:
                     finish(False, "selection superseded")
                     return
-                if not payload:
-                    self.playback.stop("SoundCloud track details are not ready")
-                finish(bool(payload), "" if payload else "SoundCloud track details are not ready")
+                started = payload is True
+                if not started:
+                    self._stop_keeping_track("SoundCloud track details are not ready")
+                finish(started, "" if started else "SoundCloud track details are not ready")
 
             self._evaluate(play_track_script(playback_id, generation), track_selected)
             GLib.timeout_add_seconds(15, self._resolution_timed_out, generation)
 
         def _advance(self, step, done=None):
+            self.skip_step = step
             target = queue_step(len(self.queue), self.queue_index, step)
             if target is None and step == 1 and self.queue:
                 # The list is over; carry on with tracks related to the last one.
@@ -610,23 +672,23 @@ def build_application(show_on_start: bool = False):
 
         def _playback_changed(self):
             if self.pending_seek and self.playback.playing:
-                duration = float(self.playback.metadata.get("durationMs", 0) or 0) / 1000
+                duration = self.playback._query_time("query_duration")
                 if duration > 0:
                     self.playback.seek(min(1.0, self.pending_seek / duration))
                 self.pending_seek = 0.0
             if self.playback.ended:
                 self.playback.ended = False
                 self.consecutive_unavailable_skips = 0
+                self._stop_keeping_track()
                 self._advance(1)
             elif should_auto_skip_unavailable(
-                self.playback.state,
+                self.playback.track_unavailable,
                 len(self.queue),
                 self.consecutive_unavailable_skips,
                 self.page_playing,
             ):
-                # Resolve failures, GStreamer errors, and dead streams all land here.
                 self.consecutive_unavailable_skips += 1
-                self._advance(1)
+                self._advance(self.skip_step)
             if self.playback.state in {"playing", "paused"}:
                 self.consecutive_unavailable_skips = 0
                 self._save_player_state()
@@ -638,12 +700,14 @@ def build_application(show_on_start: bool = False):
             if self.playback.active:
                 track = self.playback.metadata
                 position = self.playback._query_time("query_position")
+            elif self.playback.state == "resolving":
+                track, position = self.playback.metadata, self.pending_seek
             elif self.restored:
                 track = self.restored["track"]
                 position = self.restored.get("position", 0.0)
             else:
-                return snapshot
-            if not is_playback_id(track.get("playbackId")):
+                track, position = self._known_track(self.playback.metadata.get("playbackId")), 0.0
+            if track is None or not is_playback_id(track.get("playbackId")):
                 return snapshot
             snapshot["track"] = {
                 key: track.get(key) for key in
@@ -745,8 +809,7 @@ def build_application(show_on_start: bool = False):
             if isinstance(payload, dict) and "pagePlaying" in payload:
                 self.page_playing = payload.get("pagePlaying") is True
                 self.page_media_present = payload.get("playerPresent") is True
-            if (self.restored and self.playback.state == "idle"
-                    and not self.page_playing and not self.page_media_present):
+            if self.playback.state == "idle" and self._restored_is_current():
                 # The last track from before a restart, ready to resume.
                 track = self.restored["track"]
                 base = payload if isinstance(payload, dict) else {}
@@ -763,9 +826,8 @@ def build_application(show_on_start: bool = False):
                     "position": float(self.restored.get("position", 0.0)),
                     "waveform": [],
                 }
-            # Show whichever player is audible; the bar's player only when the
-            # web player is not.
-            if self.playback.state != "idle" and not (self.page_playing and not self.playback.playing):
+            # Show whichever player is audible, or the current one when neither is.
+            if self.playback.state != "idle" and (self.playback.playing or not self._page_is_current()):
                 base = payload if isinstance(payload, dict) else {}
                 payload = {**base, **self.playback.status()}
             elif self.page_playing and isinstance(payload, dict):
@@ -845,8 +907,7 @@ def build_application(show_on_start: bool = False):
         def _resolution_timed_out(self, generation):
             if (generation == self.selection_generation
                     and self.playback.state == "resolving"):
-                self.selection_generation += 1
-                self.playback.stop("SoundCloud took too long to resolve this track")
+                self._stop_keeping_track("SoundCloud took too long to resolve this track")
             return False
 
         def _respond(self, connection, request_id, payload, publish_status=False):
@@ -981,26 +1042,37 @@ def build_application(show_on_start: bool = False):
                             data_url,
                         ),
                     )
-            elif command == "play-pause":
+            elif command in {"play-pause", "play", "pause"}:
                 # Act on whichever player is audible, and never leave two playing.
                 def toggle_audible_player(payload):
                     page_playing = isinstance(payload, dict) and payload.get("pagePlaying") is True
                     self.page_playing = page_playing
+                    self.page_media_present = isinstance(payload, dict) and payload.get("playerPresent") is True
                     respond = lambda result: self._respond(
                         connection,
                         request_id,
                         {"ok": bool(result), "running": True},
                         publish_status=True,
                     )
-                    if page_playing:
-                        if self.playback.playing:
-                            self.playback.pause()
-                        self._evaluate(command_script("pause-page"), respond)
-                    elif self.playback.active:
+                    resolving = self.playback.state == "resolving"
+                    audible = (page_playing or resolving or self.playback.playing
+                               or self.playback.state == "buffering")
+                    if command != "play-pause" and audible == (command == "play"):
+                        if command == "pause":
+                            self._supersede_selection()
+                        respond(True)
+                    elif audible:
+                        if resolving:
+                            self._stop_keeping_track()
+                        paused = self.playback.pause()
+                        if page_playing:
+                            self._evaluate(command_script("pause-page"), respond)
+                        else:
+                            respond(paused or resolving)
+                    elif self.playback.active and not self._page_is_current():
                         respond(self.playback.toggle())
-                    elif (self.restored and self.playback.state in {"idle", "error"}
-                            and not (isinstance(payload, dict) and payload.get("playerPresent") is True)):
-                        # Resume the track from before the restart where it stopped.
+                    elif self._restored_is_current():
+                        # Resume an interrupted track, or the one from before the restart.
                         restored = self.restored
                         self._start_track(
                             restored["track"]["playbackId"],
@@ -1016,6 +1088,7 @@ def build_application(show_on_start: bool = False):
 
                 self._evaluate(status_script(), toggle_audible_player)
             elif command in {"next", "previous"}:
+                self.consecutive_unavailable_skips = 0
                 respond_step = lambda ok, error="": self._respond(
                     connection, request_id,
                     {"ok": ok, "running": True, **({"error": error} if error else {})},
@@ -1025,17 +1098,22 @@ def build_application(show_on_start: bool = False):
                     self.playback.active or self.playback.state in {"resolving", "error"}
                     or bool(self.restored)
                 )
-                if self.queue and bar_player_current and not self.page_playing:
+                if (command == "previous" and self._restored_is_current()
+                        and self.restored["position"] > 3):
+                    self.restored["position"] = 0.0
+                    respond_step(True)
+                elif self.queue and bar_player_current and not self._page_is_current():
                     # Walk the list the current track came from.
                     position = self.playback._query_time("query_position") if self.playback.active else 0.0
                     if command == "previous" and position > 3:
-                        respond_step(self.playback.seek(0.0))
+                        self._restart_track(respond_step)
                     else:
                         self._advance(1 if command == "next" else -1, respond_step)
-                elif command == "previous" and self.playback.active and not self.page_playing:
-                    respond_step(self.playback.seek(0.0))
+                elif command == "previous" and self.playback.active and not self._page_is_current():
+                    self._restart_track(respond_step)
                 else:
-                    if self.playback.active or self.playback.error:
+                    if self.playback.state != "idle":
+                        self._supersede_selection()
                         self.playback.stop()
                     self.restored = None
                     self._evaluate(
@@ -1056,19 +1134,26 @@ def build_application(show_on_start: bool = False):
                 kind, identifier = collection
                 self._page_list(
                     OPEN_COLLECTION_FUNCTION,
-                    {"kind": GLib.Variant("s", kind), "id": GLib.Variant("d", float(identifier))},
+                    {
+                        "kind": GLib.Variant("s", kind),
+                        "id": GLib.Variant("d", float(identifier)),
+                        "trackIds": GLib.Variant("s", json.dumps(self.mix_track_ids.get(identifier, []))),
+                    },
                     "collection", connection, request_id, {"kind": kind, "collectionId": identifier},
                 )
             elif command == "likes":
                 self._page_list(LIKED_TRACKS_FUNCTION, {}, "likes", connection, request_id, {})
             elif command == "mixes":
-                self._load_mixes(connection, request_id, 0)
+                self._load_mixes(connection, request_id, MIXES_ATTEMPTS)
+            elif command == "refresh:mixes":
+                self._reload_home_for_mixes(connection, request_id)
             elif (shuffle_source := shuffle_from_command(command)) is not None:
                 current = self.queue[self.queue_index].get("playbackId", "") if 0 <= self.queue_index < len(self.queue) else ""
                 tracks = shuffled_tracks(self._list_tracks(shuffle_source), current)
                 if not tracks:
                     self._respond(connection, request_id, {"ok": False, "error": "Nothing to shuffle yet"})
                 else:
+                    self.consecutive_unavailable_skips, self.skip_step = 0, 1
                     self.queue, self.queue_index, self.queue_source = tracks, 0, shuffle_source
                     for track in tracks:
                         self.playback_tracks.setdefault(track["playbackId"], track)
@@ -1094,19 +1179,25 @@ def build_application(show_on_start: bool = False):
                 try:
                     ratio = float(command.partition(":")[2])
                 except ValueError:
+                    ratio = math.nan
+                if not math.isfinite(ratio):
                     self._respond(
                         connection,
                         request_id,
                         {"ok": False, "error": "invalid seek position"},
                     )
                 else:
-                    if self.playback.active and not self.page_playing:
+                    if self.playback.active and not self._page_is_current():
                         self._respond(
                             connection,
                             request_id,
                             {"ok": self.playback.seek(ratio), "running": True},
                             publish_status=True,
                         )
+                    elif self._restored_is_current():
+                        seconds = float(self.restored["track"].get("durationMs", 0) or 0) / 1000
+                        self.restored["position"] = seconds * max(0.0, min(1.0, ratio))
+                        self._respond(connection, request_id, {"ok": True, "running": True}, publish_status=True)
                     else:
                         self._evaluate(
                             seek_script(ratio),
@@ -1119,6 +1210,7 @@ def build_application(show_on_start: bool = False):
                         )
             elif ((queued := queued_play_from_command(command)) is not None
                     or playback_id_from_command(command) is not None):
+                self.consecutive_unavailable_skips, self.skip_step = 0, 1
                 if queued is not None:
                     source, playback_id = queued
                     if not self._set_queue(source, playback_id):
@@ -1191,30 +1283,42 @@ def build_application(show_on_start: bool = False):
                     item["artworkId"] = token
             return collections
 
-        def _load_mixes(self, connection, request_id, attempt):
+        def _reload_home_for_mixes(self, connection, request_id):
+            self.cached_sources.discard("home")
+            self.webview.load_uri(source_uri("home"))
+            self._retry_mixes(connection, request_id, MIXES_ATTEMPTS, home_requested=True)
+
+        def _retry_mixes(self, connection, request_id, attempts_left, home_requested):
+            def retry():
+                self._load_mixes(connection, request_id, attempts_left, home_requested)
+                return False
+            GLib.timeout_add(1000, retry)
+
+        def _load_mixes(self, connection, request_id, attempts_left, home_requested=False):
             """Mixes come from Home's selections; load Home first when the page has none."""
-            def needs_home():
-                if attempt == 0:
+            def fail(error):
+                self._respond(connection, request_id, {
+                    "ok": False, "running": True, "tracks": [], "collections": [], "error": error,
+                })
+
+            def not_ready(needs_home):
+                if needs_home and not home_requested:
                     if self.page_media_present or self.page_playing:
-                        self._respond(connection, request_id, {
-                            "ok": False, "running": True, "tracks": [], "collections": [],
-                            "error": "Open Home once to load your mixes",
-                        })
-                        return
-                    self.cached_sources.discard("home")
-                    self.webview.load_uri(source_uri("home"))
-                if attempt >= 15:
-                    self._respond(connection, request_id, {
-                        "ok": False, "running": True, "tracks": [], "collections": [],
-                        "error": "SoundCloud mixes did not load",
-                    })
-                    return
-                GLib.timeout_add(1000, lambda: self._load_mixes(connection, request_id, attempt + 1) and False)
+                        fail("Refresh to load your mixes")
+                    else:
+                        self._reload_home_for_mixes(connection, request_id)
+                elif attempts_left == 0:
+                    fail("SoundCloud mixes did not load")
+                else:
+                    self._retry_mixes(connection, request_id, attempts_left - 1, home_requested)
 
-            self._page_list(MIXES_FUNCTION, {}, "", connection, request_id, {}, needs_home)
+            self._page_list(MIXES_FUNCTION, {}, "", connection, request_id, {}, not_ready)
 
-        def _page_list(self, function, arguments, list_name, connection, request_id, echo, needs_home=None):
+        def _page_list(self, function, arguments, list_name, connection, request_id, echo, not_ready=None):
             """Run a page list function (search, likes, playlist, artist) and answer with its rows."""
+            list_request = self.list_requests.get(list_name, 0) + 1
+            self.list_requests[list_name] = list_request
+
             def respond(payload):
                 self._respond(connection, request_id, {"running": True, **echo, **payload})
 
@@ -1230,13 +1334,13 @@ def build_application(show_on_start: bool = False):
                         return
                     payload = json.loads(raw)
                 except Exception:
-                    failed("SoundCloud request failed")
+                    payload = None
+                if not_ready and (not isinstance(payload, dict) or payload.get("needsHome") is True
+                                  or payload.get("error")):
+                    not_ready(isinstance(payload, dict) and payload.get("needsHome") is True)
                     return
                 if not isinstance(payload, dict):
                     failed("SoundCloud request failed")
-                    return
-                if needs_home and payload.get("needsHome") is True:
-                    needs_home()
                     return
                 error = _bounded_string(payload.get("error", ""), 128) or ""
                 if payload.get("collections"):
@@ -1244,6 +1348,8 @@ def build_application(show_on_start: bool = False):
                     if collections is None:
                         failed("SoundCloud returned invalid results")
                         return
+                    if function == MIXES_FUNCTION:
+                        self.mix_track_ids = mix_track_ids(payload)
                     respond({
                         "ok": not error, "tracks": [],
                         "collections": self._secure_collections(collections),
@@ -1260,7 +1366,7 @@ def build_application(show_on_start: bool = False):
                         self.playback_tracks[playback_id] = track
                 while len(self.playback_tracks) > MAX_TRACKS * 4:
                     self.playback_tracks.pop(next(iter(self.playback_tracks)))
-                if list_name and not error:
+                if list_name and not error and list_request == self.list_requests[list_name]:
                     self.lists[list_name] = validated["tracks"]
                 result = self._secure_tracks(validated) or {"tracks": []}
                 respond({

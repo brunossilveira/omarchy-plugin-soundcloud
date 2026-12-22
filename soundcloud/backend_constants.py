@@ -59,7 +59,7 @@ return await window.__omarchySearch(query, kind);
 
 OPEN_COLLECTION_FUNCTION = f"""
 if (typeof window.__omarchyOpenCollection !== 'function') {PAGE_FUNCTION_MISSING}
-return await window.__omarchyOpenCollection(kind, id);
+return await window.__omarchyOpenCollection(kind, id, JSON.parse(trackIds));
 """
 
 RELATED_TRACKS_FUNCTION = f"""
@@ -77,7 +77,8 @@ if (typeof window.__omarchyLikes !== 'function') {PAGE_FUNCTION_MISSING}
 return await window.__omarchyLikes();
 """
 
-MAX_SEARCH_QUERY_BYTES = 200
+# The widget allows 120 characters of up to 4 bytes each.
+MAX_SEARCH_QUERY_BYTES = 480
 
 SEARCH_KINDS = {"search": "tracks", "search-playlists": "playlists", "search-users": "users"}
 
@@ -85,7 +86,7 @@ QUEUE_SOURCES = ("home", "feed", "likes", "search", "collection")
 
 MAX_QUEUE = 100
 
-PLAYER_STATE_BYTES = 256 * 1024
+PLAYER_STATE_BYTES = 1024 * 1024
 
 GSTREAMER_PACKAGE_ELEMENTS = (
     ("gst-plugins-good", (
@@ -123,6 +124,10 @@ LIKE_TRACK_FUNCTION = r"""
 """
 
 MPRIS_BUS_NAME = "org.mpris.MediaPlayer2.omarchy_soundcloud"
+
+MIXES_ATTEMPTS = 15
+# Larger moves between status updates are seeks, not playback.
+POSITION_JUMP_SECONDS = 3.0
 
 MPRIS_PATH = "/org/mpris/MediaPlayer2"
 

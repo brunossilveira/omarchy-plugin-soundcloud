@@ -49,6 +49,12 @@ def api_request_capture_script() -> str:
       // Any authenticated api-v2 request the frontend makes; search only needs
       // its client id and authorization, not a Home/Feed route.
       let latestApiContext = null;
+      const rememberApiContext = (context) => {
+        const signedIn = context.headers.has('authorization');
+        if (signedIn || (new URL(context.requestUrl).searchParams.has('client_id')
+            && !(latestApiContext && latestApiContext.headers.has('authorization'))))
+          latestApiContext = context;
+      };
       const isApiV2 = (input) => {
         try {
           const request = input instanceof Request ? input : null;
@@ -288,7 +294,6 @@ def api_request_capture_script() -> str:
           .concat(list.filter((selection) => selection && typeof selection === 'object' && !known.has(selection.urn)))
           .slice(0, 50);
       };
-      window.__omarchyHomeSelections = () => homeSelections;
       const publish = async (path, text, context, routeGeneration) => {
         try {
           if (!(text.length > 0 && text.length <= 2 * 1024 * 1024)) throw new Error('invalid response');
@@ -411,8 +416,7 @@ def api_request_capture_script() -> str:
         if (!/^soundcloud:tracks:[0-9]+$/.test(target)
             || !Number.isSafeInteger(requestId) || requestId < 0) return false;
         const generation = ++playbackGeneration;
-        const pageAudio = document.querySelector('audio');
-        if (pageAudio && !pageAudio.paused) pageAudio.pause();
+        window.__omarchyPausePage();
         const loadItem = async () => {
           let item = playbackTracks.get(target);
           if (item) return item;
@@ -437,7 +441,7 @@ def api_request_capture_script() -> str:
             method: 'GET', headers: context.headers, credentials: context.credentials,
             cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer'
           });
-          if (!response.ok) throw new Error('track unavailable');
+          if (!response.ok) throw new Error('HTTP ' + response.status);
           const text = await boundedText(response, 2 * 1024 * 1024);
           if (!text.length) throw new Error('invalid track response');
           normalise(JSON.parse(text), context);
@@ -502,11 +506,12 @@ def api_request_capture_script() -> str:
           });
         })).catch((error) => {
           if (generation !== playbackGeneration) return;
-          const detail = /^HTTP [0-9]{3}$/.test(String(error && error.message || ''))
-            ? ' (' + error.message + ')' : '';
+          const message = String(error && error.message || '');
+          const detail = /^HTTP [0-9]{3}$/.test(message) ? ' (' + message + ')' : '';
           window.webkit.messageHandlers.omarchyPlayback.postMessage(JSON.stringify({
             ok: false,
             requestId,
+            unavailable: /^(track unavailable|invalid stream (URL|response)|HTTP (403|404|410|451))$/.test(message),
             error: 'SoundCloud could not resolve this track' + detail
           }));
         });
@@ -518,11 +523,7 @@ def api_request_capture_script() -> str:
         const context = path ? requestContext(input, init) : null;
         const routeGeneration = path ? nextRouteGeneration(path) : 0;
         if (context) latestRequestContext = context;
-        else if (isApiV2(input)) {
-          const apiContext = requestContext(input, init);
-          if (apiContext.headers.has('authorization') || new URL(apiContext.requestUrl).searchParams.has('client_id'))
-            latestApiContext = apiContext;
-        }
+        else if (isApiV2(input)) rememberApiContext(requestContext(input, init));
         markLoading(path);
         return originalFetch(input, init).then((response) => {
           if (path && response.ok) {
@@ -576,7 +577,7 @@ def api_request_capture_script() -> str:
         const path = context.path;
         const routeGeneration = path ? nextRouteGeneration(path) : 0;
         if (path) latestRequestContext = context;
-        else if (context.api) latestApiContext = context;
+        else if (context.api) rememberApiContext(context);
         markLoading(path);
         if (path) this.addEventListener('load', function() {
           if (this.status >= 200 && this.status < 300
@@ -637,18 +638,24 @@ def api_request_capture_script() -> str:
       // Track SoundCloud's own web player so the backend can keep only one
       // player audible and pause the page when its window closes.
       const pageMedia = new Set();
+      const isAudible = (item) => !item.paused && !item.ended && !item.muted;
       if (typeof HTMLMediaElement !== 'undefined' && HTMLMediaElement.prototype
           && typeof HTMLMediaElement.prototype.play === 'function') {
         const originalPlay = HTMLMediaElement.prototype.play;
         HTMLMediaElement.prototype.play = function() {
           try {
-            if (pageMedia.size >= 16 && !pageMedia.has(this)) pageMedia.clear();
+            if (pageMedia.size >= 16)
+              for (const item of pageMedia) if (!isAudible(item)) pageMedia.delete(item);
             pageMedia.add(this);
             if (typeof window.__omarchyVolume === 'number') this.volume = window.__omarchyVolume;
-            window.webkit.messageHandlers.omarchyPlayback.postMessage(
-              JSON.stringify({ event: 'page-play' }));
           } catch (_) {}
-          return originalPlay.apply(this, arguments);
+          const started = originalPlay.apply(this, arguments);
+          // A blocked or aborted play() never becomes audible.
+          Promise.resolve(started).then(() => {
+            if (isAudible(this)) window.webkit.messageHandlers.omarchyPlayback.postMessage(
+              JSON.stringify({ event: 'page-play' }));
+          }).catch(() => {});
+          return started;
         };
       }
       const pageMediaElements = () => {
@@ -660,7 +667,7 @@ def api_request_capture_script() -> str:
       };
       window.__omarchyPagePlaying = function() {
         for (const item of pageMediaElements()) {
-          try { if (!item.paused && !item.ended) return true; } catch (_) {}
+          if (isAudible(item)) return true;
         }
         return false;
       };
@@ -668,17 +675,15 @@ def api_request_capture_script() -> str:
       window.__omarchyPageMediaState = function() {
         let chosen = null;
         for (const item of pageMediaElements()) {
-          try {
-            if (!item.paused && !item.ended) { chosen = item; break; }
-            chosen = item;
-          } catch (_) {}
+          chosen = item;
+          if (isAudible(item)) break;
         }
         if (!chosen) return { present: false, playing: false, duration: 0, position: 0 };
         const duration = Number(chosen.duration);
         const position = Number(chosen.currentTime);
         return {
           present: true,
-          playing: !chosen.paused && !chosen.ended,
+          playing: isAudible(chosen),
           duration: Number.isFinite(duration) && duration > 0 ? duration : 0,
           position: Number.isFinite(position) && position > 0 ? position : 0
         };
@@ -690,7 +695,7 @@ def api_request_capture_script() -> str:
           if (control) control.click();
         } catch (_) {}
         for (const item of pageMediaElements()) {
-          try { if (!item.paused) item.pause(); } catch (_) {}
+          if (isAudible(item)) item.pause();
         }
         return true;
       };
@@ -718,7 +723,8 @@ def api_request_capture_script() -> str:
         if (clientId) request.searchParams.set('client_id', clientId);
         const response = await originalFetch(request.href, {
           method: 'GET', headers: context.headers, credentials: context.credentials,
-          cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer'
+          cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer',
+          signal: AbortSignal.timeout(10000)
         });
         if (!response.ok) throw new Error('SoundCloud request failed (HTTP ' + response.status + ')');
         const text = await boundedText(response, 2 * 1024 * 1024);
@@ -773,8 +779,7 @@ def api_request_capture_script() -> str:
         }
         return tracksInOrder(ids, tracks).slice(0, 100);
       };
-      // Mixes come from Home's selections; a mix is opened by its row number.
-      const mixTrackIds = new Map();
+      // Mixes come from Home's selections; a mix is identified by its row number.
       const selectionRank = (selection) => {
         const urn = String(selection && selection.urn || '');
         const order = ['your-moods', 'personalized-tracks', 'artist-stations', 'recently-played'];
@@ -783,7 +788,6 @@ def api_request_capture_script() -> str:
       };
       window.__omarchyMixes = async function() {
         if (!homeSelections.length) return JSON.stringify({ collections: [], needsHome: true });
-        mixTrackIds.clear();
         const collections = [];
         const seen = new Set();
         const selections = homeSelections.slice().sort((a, b) => selectionRank(a) - selectionRank(b));
@@ -804,9 +808,8 @@ def api_request_capture_script() -> str:
               const ids = item.tracks.slice(0, 100).map((entry) => positiveId(entry && entry.id)).filter(Boolean);
               if (!ids.length) continue;
               seen.add(key);
-              mixTrackIds.set(collections.length + 1, ids);
               collections.push({
-                kind: 'mix', id: collections.length + 1,
+                kind: 'mix', id: collections.length + 1, trackIds: ids,
                 title: String(item.title || item.short_title || 'Mix').slice(0, 512),
                 subtitle: [group, ids.length + ' tracks'].filter(Boolean).join('  •  ').slice(0, 256),
                 artUrl: art, url: link
@@ -873,14 +876,14 @@ def api_request_capture_script() -> str:
           return JSON.stringify({ tracks: [], collections: [], error: failure(error) });
         }
       };
-      window.__omarchyOpenCollection = async function(kind, value) {
+      window.__omarchyOpenCollection = async function(kind, value, mixTrackIds) {
         const id = positiveId(Number(value));
         if (!id || !['playlist', 'user', 'mix'].includes(kind))
           return JSON.stringify({ tracks: [], error: 'SoundCloud could not open this' });
         try {
           if (kind === 'mix') {
-            const ids = mixTrackIds.get(id);
-            if (!ids) throw new Error('SoundCloud mixes changed, open Mixes again');
+            const ids = mixTrackIds.map(positiveId).filter(Boolean);
+            if (!ids.length) throw new Error('SoundCloud mixes changed, refresh Mixes');
             return JSON.stringify({ tracks: await tracksForIds(ids) });
           }
           if (kind === 'user') {
@@ -1006,7 +1009,7 @@ def status_script() -> str:
         const match = background.match(/url\(["']?(.*?)["']?\)/);
         if (match) { artUrl = match[1].slice(0, 2048); break; }
       }
-      const pagePlaying = (!!audio && !audio.paused) || hooked.playing === true;
+      const pagePlaying = (!!audio && !audio.paused && !audio.muted) || hooked.playing === true;
       return {
         playerPresent,
         pagePlaying,

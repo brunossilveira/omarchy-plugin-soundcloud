@@ -219,6 +219,7 @@ class GstPlayback:
         self.has_started = False
         self.metadata: dict[str, object] = {}
         self.error = ""
+        self.track_unavailable = False
         self.generation = 0
         self.volume = 1.0
         self.ended = False
@@ -239,7 +240,7 @@ class GstPlayback:
         if pipeline is not self.current or generation != self.generation:
             return
         if message.type == self.Gst.MessageType.ERROR:
-            self.stop("SoundCloud could not play this track")
+            self.stop("SoundCloud could not play this track", track_unavailable=True)
         elif message.type == self.Gst.MessageType.EOS:
             self.playing = False
             self.state = "paused"
@@ -268,7 +269,7 @@ class GstPlayback:
             bus.remove_signal_watch()
         previous.set_state(self.Gst.State.NULL)
 
-    def stop(self, error: str = "") -> None:
+    def stop(self, error: str = "", track_unavailable: bool = False) -> None:
         self._stop_current()
         self.active = False
         self.playing = False
@@ -278,6 +279,7 @@ class GstPlayback:
             {"playbackId": self.metadata.get("playbackId", "")} if error else {}
         )
         self.error = error[:128]
+        self.track_unavailable = track_unavailable
         self.state = "error" if self.error else "idle"
         self.on_change()
 
@@ -301,6 +303,7 @@ class GstPlayback:
         self.has_started = False
         self.metadata = dict(metadata)
         self.error = ""
+        self.track_unavailable = False
         self.state = "resolving"
         self.on_change()
         return self.generation
@@ -333,12 +336,13 @@ class GstPlayback:
         result = pipeline.set_state(self.Gst.State.PLAYING)
         if result == self.Gst.StateChangeReturn.FAILURE:
             self._stop_current()
-            return self._fail("SoundCloud could not play this track")
+            return self._fail("SoundCloud could not play this track", track_unavailable=True)
         return True
 
-    def _fail(self, message: str) -> bool:
+    def _fail(self, message: str, track_unavailable: bool = False) -> bool:
         self.active = False
         self.error = message[:128]
+        self.track_unavailable = track_unavailable
         self.state = "error"
         self.on_change()
         return False
@@ -365,32 +369,28 @@ class GstPlayback:
         if not self.hls_slots.acquire(blocking=False):
             self._stop_current()
             return self._fail("SoundCloud playback is busy")
-        self.hls_executor.submit(
-            self._feed_hls_bounded,
-            generation,
-            source,
-            uri,
-            time.monotonic() + HLS_OPERATION_SECONDS,
-        )
+        self.hls_executor.submit(self._feed_hls_bounded, generation, source, uri)
         return True
 
-    def _feed_hls_bounded(self, generation: int, source, uri: str, deadline: float) -> None:
+    def _feed_hls_bounded(self, generation: int, source, uri: str) -> None:
         try:
-            self._feed_hls(generation, source, uri, deadline)
+            self._feed_hls(generation, source, uri)
         finally:
             self.hls_slots.release()
 
-    def _feed_hls(self, generation: int, source, uri: str, deadline: float) -> None:
+    def _feed_hls(self, generation: int, source, uri: str) -> None:
+        # Pushing audio blocks for as long as it plays, so only fetches are timed.
+        fetch_deadline = lambda: time.monotonic() + HLS_OPERATION_SECONDS
         try:
             total_bytes = 0
             cancelled = lambda: generation != self.generation
-            for segment in hls_segment_urls(uri, deadline=deadline, cancelled=cancelled):
+            for segment in hls_segment_urls(uri, deadline=fetch_deadline(), cancelled=cancelled):
                 if generation != self.generation:
                     return
                 data = fetch_private_media(
                     segment,
                     4 * 1024 * 1024,
-                    deadline=deadline,
+                    deadline=fetch_deadline(),
                     cancelled=cancelled,
                 )
                 total_bytes += len(data)
@@ -409,7 +409,7 @@ class GstPlayback:
 
     def _hls_failed(self, generation: int) -> bool:
         if generation == self.generation:
-            self.stop("SoundCloud could not stream this track")
+            self.stop("SoundCloud could not stream this track", track_unavailable=True)
         return False
 
     def toggle(self) -> bool:
@@ -421,6 +421,10 @@ class GstPlayback:
     def pause(self) -> bool:
         if not self.active or self.current is None:
             return False
+        if self.state == "buffering":
+            self.has_started = True
+            self.state = "paused"
+            self.on_change()
         return self.current.set_state(self.Gst.State.PAUSED) != self.Gst.StateChangeReturn.FAILURE
 
     def seek(self, ratio: float) -> bool:

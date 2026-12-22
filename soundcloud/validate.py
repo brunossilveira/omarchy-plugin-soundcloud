@@ -131,7 +131,7 @@ def validate_collections_payload(payload: object) -> list[dict[str, object]] | N
     collections = []
     for item in items:
         if not isinstance(item, dict):
-            return None
+            continue
         kind = item.get("kind")
         identifier = item.get("id")
         title = _bounded_string(item.get("title", ""), MAX_TITLE_BYTES)
@@ -139,10 +139,10 @@ def validate_collections_payload(payload: object) -> list[dict[str, object]] | N
         url = _bounded_string(item.get("url", ""), MAX_URL_BYTES)
         art_url = _bounded_string(item.get("artUrl", ""), MAX_URL_BYTES)
         if (kind not in {"playlist", "user", "mix"} or isinstance(identifier, bool)
-                or not isinstance(identifier, int) or not 0 < identifier < 10**16
+                or not isinstance(identifier, int) or not 0 < identifier < 2**53
                 or None in (title, subtitle, url, art_url) or not title
                 or not is_soundcloud_uri(url)):
-            return None
+            continue
         collections.append({
             "kind": kind,
             "id": identifier,
@@ -152,6 +152,18 @@ def validate_collections_payload(payload: object) -> list[dict[str, object]] | N
             "artUrl": art_url if art_url and is_allowed_artwork_uri(art_url) else "",
         })
     return collections
+
+def mix_track_ids(payload: dict[str, object]) -> dict[int, list[int]]:
+    """Track ids of every mix in a page's collections payload."""
+    return {
+        item["id"]: [
+            track_id for track_id in item["trackIds"][:MAX_TRACKS]
+            if _bounded_integer(track_id, 0, 2**53 - 1) > 0
+        ]
+        for item in payload["collections"]
+        if isinstance(item, dict) and item.get("kind") == "mix"
+        and isinstance(item.get("id"), int) and isinstance(item.get("trackIds"), list)
+    }
 
 def sanitize_player_state(payload: object) -> dict[str, object]:
     """The remembered volume, last track, and its queue, all re-validated."""

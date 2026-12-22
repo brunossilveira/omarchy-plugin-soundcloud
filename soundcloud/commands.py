@@ -137,13 +137,13 @@ def queue_step(length: int, index: int, step: int) -> int | None:
     return target if 0 <= index < length and 0 <= target < length else None
 
 def should_auto_skip_unavailable(
-    state: str,
+    track_unavailable: bool,
     queue_length: int,
     consecutive_skips: int,
     page_playing: bool = False,
     limit: int = 25,
 ) -> bool:
     """True when a failed resolve/play should advance to the next queued track."""
-    if page_playing or state != "error" or queue_length <= 0 or limit <= 0:
+    if page_playing or not track_unavailable or queue_length <= 0 or limit <= 0:
         return False
     return consecutive_skips < min(queue_length, limit)

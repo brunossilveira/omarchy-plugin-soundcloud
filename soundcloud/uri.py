@@ -115,15 +115,15 @@ def apply_graphics_workarounds(env: dict[str, str] | None = None) -> bool:
     Hyprland treats that as a protocol error. On NVIDIA, disabling the
     DMA-BUF renderer avoids the error but draws a blank white window with
     current drivers, so explicit sync is turned off and DMA-BUF stays on.
-    An explicit WEBKIT_DISABLE_DMABUF_RENDERER in the environment is left
-    untouched. Other drivers still take the DMA-BUF workaround.
+    A value already set in the environment is left untouched. Other drivers
+    still take the DMA-BUF workaround.
     """
     values = os.environ if env is None else env
     if not values.get("HYPRLAND_INSTANCE_SIGNATURE"):
         return False
     changed = False
     if nvidia_driver_loaded():
-        if values.get("__NV_DISABLE_EXPLICIT_SYNC") != "1":
+        if "__NV_DISABLE_EXPLICIT_SYNC" not in values:
             values["__NV_DISABLE_EXPLICIT_SYNC"] = "1"
             changed = True
         return changed
