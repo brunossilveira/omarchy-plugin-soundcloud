@@ -31,6 +31,7 @@ import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
+from http.client import HTTPException
 from pathlib import Path
 from typing import Mapping, cast
 from urllib.parse import urljoin, urlparse, urlunparse
@@ -51,6 +52,8 @@ API_TRACK_LISTS = {
     "likes": "/users/{user_id}/track_likes",
     "history": "/me/play-history/tracks",
 }
+TRACK_SOURCES = ("home", "feed", *API_TRACK_LISTS)
+MAX_LISTED_TRACKS = MAX_TRACKS * len(TRACK_SOURCES)
 MAX_PLAY_COUNT = 10**12
 MAX_TRACK_DURATION_MS = 7 * 24 * 60 * 60 * 1000
 MAX_ARTWORK_BYTES = 131072
@@ -683,6 +686,19 @@ def merge_track_pages(
         if isinstance(url, str) and url:
             merged[url] = track
     return list(merged.values())[:max(0, limit)]
+
+
+def remember_playback_tracks(
+    remembered: dict[str, dict[str, object]], tracks: list[dict[str, object]]
+) -> None:
+    """Make tracks playable by ID, keeping enough of them for every list to be full."""
+    for track in tracks:
+        playback_id = track.get("playbackId")
+        if is_playback_id(playback_id):
+            remembered.pop(playback_id, None)
+            remembered[playback_id] = track
+    while len(remembered) > MAX_LISTED_TRACKS:
+        remembered.pop(next(iter(remembered)))
 
 
 def load_more_script(source: str) -> str | None:
@@ -1400,6 +1416,10 @@ def _bounded_string(value: object, maximum: int) -> str | None:
     return value
 
 
+def _truncate_utf8(value: str, maximum: int) -> str:
+    return value.encode("utf-8", "ignore")[:maximum].decode("utf-8", "ignore")
+
+
 def _finite_number(value: object, minimum: float, maximum: float) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
@@ -1508,7 +1528,7 @@ def sanitize_track_cache(payload: object) -> dict[str, list[dict[str, object]]]:
     if not isinstance(payload, dict):
         return {}
     sanitized = {}
-    for source in ("home", "feed", *API_TRACK_LISTS):
+    for source in TRACK_SOURCES:
         tracks = payload.get(source)
         if not isinstance(tracks, list) or not tracks:
             continue
@@ -2085,8 +2105,11 @@ def soundcloud_api_request(method: str, path: str, token: str, maximum: int = 25
             "User-Agent": "Mozilla/5.0",
         },
     )
-    with _api_opener.open(request, timeout=10.0) as response:
-        data = response.read(maximum + 1)
+    try:
+        with _api_opener.open(request, timeout=10.0) as response:
+            data = response.read(maximum + 1)
+    except HTTPException as error:
+        raise OSError("SoundCloud API response was cut short") from error
     if len(data) > maximum:
         raise ValueError("API response too large")
     return json.loads(data) if data.strip() else None
@@ -2108,16 +2131,16 @@ def track_from_entry(item: object) -> dict[str, object] | None:
     publisher = track.get("publisher_metadata") if isinstance(track.get("publisher_metadata"), dict) else {}
     artist = user.get("username") or user.get("full_name") or publisher.get("artist") or ""
     art_url = track.get("artwork_url") or user.get("avatar_url") or ""
-    play_count = track.get("playback_count")
-    return {
+    validated = validate_tracks_payload({"tracks": [{
         "playbackId": f"soundcloud:tracks:{track_id}",
-        "title": title.strip()[:512],
-        "artist": str(artist)[:256],
-        "url": permalink[:2048],
-        "artUrl": str(art_url)[:2048],
-        "playCount": play_count if isinstance(play_count, int) and not isinstance(play_count, bool) else 0,
+        "title": _truncate_utf8(title.strip(), MAX_TITLE_BYTES),
+        "artist": _truncate_utf8(str(artist), MAX_ARTIST_BYTES),
+        "url": permalink,
+        "artUrl": _truncate_utf8(str(art_url), MAX_URL_BYTES),
+        "playCount": track.get("playback_count"),
         "durationMs": duration,
-    }
+    }]})
+    return validated["tracks"][0] if validated is not None else None
 
 
 class TrackLikes:
@@ -2140,25 +2163,29 @@ class TrackLikes:
         self.token: str | None = None
         self.user_id: int | None = None
         self.liked_ids: set[int] | None = None
+        self.list_account: tuple[str, int] | None = None
         self.loading = False
         self.last_attempt = -math.inf
 
-    def _identify(self) -> str:
+    def _signed_in_token(self) -> str:
         token = self.load_token()
         if not token:
             raise PermissionError("not signed in")
+        return token
+
+    def _request_user_id(self, token: str) -> int:
+        me = self.request("GET", "/me", token)
+        user_id = me.get("id") if isinstance(me, dict) else None
+        if isinstance(user_id, bool) or not isinstance(user_id, int) or user_id <= 0:
+            raise ValueError("invalid account response")
+        return user_id
+
+    def _session(self) -> str:
+        token = self._signed_in_token()
         if token != self.token:
             self.token, self.user_id, self.liked_ids = token, None, None
         if self.user_id is None:
-            me = self.request("GET", "/me", token)
-            user_id = me.get("id") if isinstance(me, dict) else None
-            if isinstance(user_id, bool) or not isinstance(user_id, int) or user_id <= 0:
-                raise ValueError("invalid account response")
-            self.user_id = user_id
-        return token
-
-    def _session(self) -> str:
-        token = self._identify()
+            self.user_id = self._request_user_id(token)
         if self.liked_ids is None:
             liked_ids = set()
             path = "/me/track_likes/ids?limit=200"
@@ -2185,17 +2212,20 @@ class TrackLikes:
     def tracks_page(self, source: str, cursor: str | None = None) -> tuple[list[dict[str, object]], str | None]:
         """One page of an `API_TRACK_LISTS` list, newest first, and the cursor for the next page.
 
-        `cursor` is only ever a value this method returned earlier.
+        `cursor` is only ever a value this method returned earlier. It never takes `lock`,
+        which is held for as long as it takes to read every liked ID.
         """
-        with self.lock:
-            token = self._identify()
-            list_path = API_TRACK_LISTS[source].format(user_id=self.user_id)
+        token = self._signed_in_token()
+        account = self.list_account
+        if account is None or account[0] != token:
+            account = self.list_account = (token, self._request_user_id(token))
+        list_path = API_TRACK_LISTS[source].format(user_id=account[1])
         payload = self.request(
             "GET", cursor or f"{list_path}?limit={self.PAGE_SIZE}", token, 2 * 1024 * 1024
         )
         items = payload.get("collection") if isinstance(payload, dict) else None
         if not isinstance(items, list):
-            raise ValueError("invalid likes response")
+            raise ValueError(f"invalid {source} response")
         tracks = [track for track in map(track_from_entry, items) if track is not None]
         next_href = payload.get("next_href")
         parsed = urlparse(next_href) if isinstance(next_href, str) else None
@@ -2236,6 +2266,111 @@ class TrackLikes:
                 liked_ids.add(track_id)
             else:
                 liked_ids.discard(track_id)
+
+
+@dataclass
+class AccountListState:
+    """Paging progress of one account list; `loaded_at` is when its first page was requested."""
+
+    cursor: str | None = None
+    loading: bool = False
+    loaded_at: float = -math.inf
+    outdated_at: float = -math.inf
+
+
+class AccountTrackLists:
+    """Loads, caches and refreshes the `API_TRACK_LISTS` of the signed-in account.
+
+    Every method runs on the main thread; only `fetch_page` runs on a worker.
+    """
+
+    MAX_PAGES_WITHOUT_NEW_TRACKS = 5
+
+    def __init__(self, load_token, fetch_page, tracks, publish, schedule, spawn=None, clock=time.monotonic):
+        self.load_token = load_token
+        self.fetch_page = fetch_page
+        self.tracks = tracks
+        self.publish = publish
+        self.schedule = schedule
+        self.spawn = spawn or (lambda target: threading.Thread(target=target, daemon=True).start())
+        self.clock = clock
+        self.token: str | None = None
+        self.states = {source: AccountListState() for source in API_TRACK_LISTS}
+
+    def _follow_account(self) -> None:
+        token = self.load_token()
+        if token == self.token:
+            return
+        if self.token is not None:
+            for source in API_TRACK_LISTS:
+                self.tracks.pop(source, None)
+                self.publish(source, [], True, False, 0, "")
+        self.token = token
+        self.states = {source: AccountListState() for source in API_TRACK_LISTS}
+
+    def open(self, source: str) -> tuple[list[dict[str, object]], bool]:
+        """The cached tracks, refreshed in the background when old, and whether to wait for them."""
+        self._follow_account()
+        state = self.states[source]
+        if (state.loaded_at <= state.outdated_at
+                or self.clock() - state.loaded_at > API_LIST_REFRESH_SECONDS):
+            self._load(source, reset=True)
+        tracks = self.tracks.get(source, [])
+        return tracks, state.loading and not tracks
+
+    def load_more(self, source: str) -> tuple[bool, bool]:
+        """Whether a next page started loading, and whether there is one."""
+        self._follow_account()
+        has_more = self.states[source].cursor is not None
+        return has_more and self._load(source, reset=False), has_more
+
+    def mark_outdated(self, source: str) -> None:
+        self.states[source].outdated_at = self.clock()
+
+    def _load(self, source: str, reset: bool) -> bool:
+        state = self.states[source]
+        if state.loading:
+            return False
+        state.loading = True
+        cursor = None if reset else state.cursor
+        self._fetch(source, state, reset, self.clock(), cursor, self.MAX_PAGES_WITHOUT_NEW_TRACKS)
+        return True
+
+    def _fetch(self, source, state, reset, started_at, cursor, pages_left) -> None:
+        def worker():
+            tracks, next_cursor, error = [], None, ""
+            try:
+                tracks, next_cursor = self.fetch_page(source, cursor)
+            except PermissionError:
+                error = f"Sign in to SoundCloud to see your {source}"
+            except (OSError, ValueError):
+                error = f"Could not load your {source}"
+            self.schedule(
+                self._loaded, source, state, reset, started_at, pages_left - 1, tracks, next_cursor, error
+            )
+
+        self.spawn(worker)
+
+    def _loaded(self, source, state, reset, started_at, pages_left, tracks, next_cursor, error) -> bool:
+        if state is not self.states[source]:
+            return False
+        existing = self.tracks.get(source, [])
+        if error:
+            state.loading = False
+            self.publish(source, existing, False, state.cursor is not None, 0, error)
+            return False
+        merged = merge_track_pages(existing, tracks, reset=reset)
+        added_count = len(merged) - (0 if reset else len(existing))
+        if added_count == 0 and next_cursor and pages_left:
+            self._fetch(source, state, reset, started_at, next_cursor, pages_left)
+            return False
+        state.loading = False
+        state.cursor = next_cursor if len(merged) < MAX_TRACKS and added_count > 0 else None
+        if reset:
+            state.loaded_at = started_at
+        self.tracks[source] = merged
+        self.publish(source, merged, reset, state.cursor is not None, added_count, "")
+        return False
 
 
 BOT_CHECK_MESSAGE = "SoundCloud wants a quick check. Solve it in the SoundCloud window, then tap the heart again."
@@ -2829,10 +2964,13 @@ def build_application(show_on_start: bool = False):
                 for track in tracks
                 if is_playback_id(track.get("playbackId"))
             }
-            self.api_lists = {
-                source: {"cursor": None, "loading": False, "loaded_at": -math.inf}
-                for source in API_TRACK_LISTS
-            }
+            self.account_lists = AccountTrackLists(
+                self.track_likes.load_token,
+                self.track_likes.tracks_page,
+                self.track_cache,
+                self._account_list_loaded,
+                GLib.idle_add,
+            )
             self.selection_generation = 0
             self.track_cache_save_pending = False
             self.had_subscriber = False
@@ -2956,12 +3094,7 @@ def build_application(show_on_start: bool = False):
                 incoming_tracks = page.get("tracks")
                 if not isinstance(incoming_tracks, list):
                     return
-                for track in incoming_tracks:
-                    playback_id = track.get("playbackId")
-                    if is_playback_id(playback_id):
-                        self.playback_tracks[playback_id] = track
-                while len(self.playback_tracks) > MAX_TRACKS * 2:
-                    self.playback_tracks.pop(next(iter(self.playback_tracks)))
+                remember_playback_tracks(self.playback_tracks, incoming_tracks)
                 existing_tracks = self.track_cache.get(source, [])
                 reset = payload.get("reset") is True
                 merged_tracks = merge_track_pages(
@@ -3003,9 +3136,7 @@ def build_application(show_on_start: bool = False):
             )
             if result["tracks"]:
                 self.track_cache[source] = merged_tracks
-                if not self.track_cache_save_pending:
-                    self.track_cache_save_pending = True
-                    GLib.idle_add(self._save_track_cache)
+                self._schedule_track_cache_save()
 
         def _playback_message_received(self, _manager, message):
             try:
@@ -3062,64 +3193,26 @@ def build_application(show_on_start: bool = False):
                 pass
             return False
 
-        def _load_api_list(self, source, reset):
-            """Fetch one page of an account list on a worker thread; False if one is already loading."""
-            state = self.api_lists[source]
-            if state["loading"]:
-                return False
-            state["loading"] = True
-            cursor = None if reset else state["cursor"]
+        def _schedule_track_cache_save(self):
+            if not self.track_cache_save_pending:
+                self.track_cache_save_pending = True
+                GLib.idle_add(self._save_track_cache)
 
-            def worker():
-                tracks, next_cursor, error = [], None, ""
-                try:
-                    tracks, next_cursor = self.track_likes.tracks_page(source, cursor)
-                except PermissionError:
-                    error = f"Sign in to SoundCloud to see your {source}"
-                except (OSError, ValueError):
-                    error = f"Could not load your {source}"
-                GLib.idle_add(self._api_list_loaded, source, reset, tracks, next_cursor, error)
-
-            threading.Thread(target=worker, daemon=True).start()
-            return True
-
-        def _api_list_loaded(self, source, reset, tracks, next_cursor, error):
-            state = self.api_lists[source]
-            state["loading"] = False
-            existing = self.track_cache.get(source, [])
-            if error:
-                reset, merged, added_count = False, existing, 0
-            else:
-                merged = merge_track_pages(existing, tracks, reset=reset)
-                added_count = max(0, len(merged) - (0 if reset else len(existing)))
-                state["cursor"] = (
-                    next_cursor if len(merged) < MAX_TRACKS and (reset or added_count > 0) else None
-                )
-                state["loaded_at"] = time.monotonic()
-            result = self._secure_tracks({"tracks": merged})
-            if result is None:
-                return False
-            for track in merged:
-                self.playback_tracks[track["playbackId"]] = track
-            while len(self.playback_tracks) > MAX_TRACKS * 2:
-                self.playback_tracks.pop(next(iter(self.playback_tracks)))
+        def _account_list_loaded(self, source, tracks, reset, has_more, added_count, error):
+            remember_playback_tracks(self.playback_tracks, tracks)
             self.status_subscribers.publish_message(
                 {
                     "type": "tracks",
                     "source": source,
                     "reset": reset,
-                    "hasMore": state["cursor"] is not None,
+                    "hasMore": has_more,
                     "addedCount": added_count,
                     **({"error": error} if error else {}),
-                    **result,
+                    **self._secure_tracks({"tracks": tracks}),
                 }
             )
-            if not error and merged:
-                self.track_cache[source] = merged
-                if not self.track_cache_save_pending:
-                    self.track_cache_save_pending = True
-                    GLib.idle_add(self._save_track_cache)
-            return False
+            if not error:
+                self._schedule_track_cache_save()
 
         def _publish_cached_tracks(self, source):
             cached = self.track_cache.get(source)
@@ -3267,7 +3360,7 @@ def build_application(show_on_start: bool = False):
                 token = hashlib.sha256(remote_art.encode("utf-8")).hexdigest()[:24]
                 self.track_artwork_urls[token] = remote_art
                 self.track_artwork_urls.move_to_end(token)
-                while len(self.track_artwork_urls) > 200:
+                while len(self.track_artwork_urls) > MAX_LISTED_TRACKS:
                     self.track_artwork_urls.popitem(last=False)
                 track["artworkId"] = token
             return result
@@ -3334,22 +3427,19 @@ def build_application(show_on_start: bool = False):
                 # page only records on Home and Feed, so keep the page on one of them.
                 if self.webview and not is_track_source_page(self.webview.get_uri() or ""):
                     self.webview.load_uri(source_uri("home"))
-                cached = self._secure_tracks({"tracks": self.track_cache.get(source, [])})
-                if time.monotonic() - self.api_lists[source]["loaded_at"] > API_LIST_REFRESH_SECONDS:
-                    self._load_api_list(source, reset=True)
+                tracks, pending = self.account_lists.open(source)
                 self._respond(
                     connection,
                     request_id,
                     {
-                        "ok": cached is not None,
+                        "ok": True,
                         "running": True,
-                        **(cached or {"tracks": [], "error": "invalid track data"}),
-                        **({"pending": True} if cached is not None and not cached["tracks"] else {}),
+                        **self._secure_tracks({"tracks": tracks}),
+                        **({"pending": True} if pending else {}),
                     },
                 )
             elif (source := api_list_source_from_command(command, "load-more:")) is not None:
-                has_cursor = self.api_lists[source]["cursor"] is not None
-                started = has_cursor and self._load_api_list(source, reset=False)
+                started, has_more = self.account_lists.load_more(source)
                 self._respond(
                     connection,
                     request_id,
@@ -3357,7 +3447,7 @@ def build_application(show_on_start: bool = False):
                         "ok": True,
                         "running": True,
                         "started": started,
-                        "hasMore": self.api_lists[source]["cursor"] is not None,
+                        "hasMore": has_more,
                     },
                 )
             elif (source := load_more_source_from_command(command)) is not None:
@@ -3552,7 +3642,7 @@ def build_application(show_on_start: bool = False):
                 def update_like():
                     try:
                         self.track_likes.set_liked(int(playback_id.rpartition(":")[2]), liked)
-                        self.api_lists["likes"]["loaded_at"] = -math.inf  # refresh the Likes tab on next view
+                        GLib.idle_add(self.account_lists.mark_outdated, "likes")
                         payload = {"ok": True, "running": True, "playbackId": playback_id, "liked": liked}
                     except BotCheckRequired:
                         GLib.idle_add(self.show_login)
