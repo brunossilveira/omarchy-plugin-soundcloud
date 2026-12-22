@@ -85,6 +85,7 @@ BarWidget {
     popupOpen = true
     if (!backendConnected) startBackend(false)
     else if (tracks.length === 0) selectTab(selectedTab)
+    else if (isAccountTab(selectedTab)) refreshTracks()
   }
 
   function close() { popupOpen = false }
@@ -116,8 +117,6 @@ BarWidget {
     tracksRequestPending = sendCommand("tracks:" + selectedTab, "tracks:" + selectedTab) > 0
   }
 
-  // Likes and History are read from the SoundCloud account API by the backend,
-  // not from the hidden page, so selecting them never navigates it.
   function isAccountTab(tab) { return tab === "likes" || tab === "history" }
 
   function tabLabel(tab) {
@@ -163,6 +162,7 @@ BarWidget {
     tracks = tracksFor(tab)
     tracksLoading = true
     trackLoadAttempts = 0
+    lastError = ""
     if (!isAccountTab(tab)) runAction(tab)
     refreshTracks()
   }
@@ -223,8 +223,10 @@ BarWidget {
       setHasMore(sourceTab, true)
       setLoadMoreAtCount(sourceTab, 0)
     }
-    if (result && result.error) lastError = String(result.error)
-    if (selectedTab === sourceTab) tracksLoading = applied.loading
+    if (selectedTab === sourceTab) {
+      if (result && result.error) lastError = String(result.error)
+      tracksLoading = applied.loading
+    }
   }
 
   function requestTrackArtwork(artworkId) {
@@ -293,6 +295,10 @@ BarWidget {
     feedLoadMorePending = false
     likesLoadMorePending = false
     historyLoadMorePending = false
+    homeLoadMoreAtCount = 0
+    feedLoadMoreAtCount = 0
+    likesLoadMoreAtCount = 0
+    historyLoadMoreAtCount = 0
     trackArtworkPending = ({})
     tracksLoading = false
     trackLoadAttempts = 0
@@ -422,7 +428,7 @@ BarWidget {
         setLoadMoreAtCount(messageSource, 0)
       }
       applyTracks(message, messageSource)
-      if (message.cached !== true) trackLoadAttempts = 50
+      if (message.cached !== true && messageSource === selectedTab) trackLoadAttempts = 50
       return
     }
     if (message.type !== "response") return
