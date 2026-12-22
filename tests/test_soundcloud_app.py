@@ -1063,14 +1063,10 @@ eval({json.dumps(script)});
         class Pipeline:
             def __init__(self, name): self.name=name; self.bus=Bus(); self.states=[]
             def get_bus(self): return self.bus
-            def set_property(self, *_args): pass
+            def get_by_name(self, _name): return mock.Mock()
             def set_state(self, state): self.states.append(state); return Gst.StateChangeReturn.SUCCESS
-        class Factory:
-            made=[]
-            @classmethod
-            def make(cls, _kind, name): p=Pipeline(name); cls.made.append(p); return p
         class Gst:
-            ElementFactory=Factory
+            parse_launch=staticmethod(Pipeline)
             class State: NULL='null'; PLAYING='playing'; PAUSED='paused'
             class StateChangeReturn: FAILURE='failure'; SUCCESS='success'
             class MessageType: ERROR='error'; EOS='eos'; STATE_CHANGED='state'
@@ -1104,7 +1100,7 @@ eval({json.dumps(script)});
             def remove_signal_watch(self): self.watch_removed = True
 
         class Pipeline:
-            def __init__(self): self.bus = Bus(); self.states = []; self.source = object()
+            def __init__(self): self.bus = Bus(); self.states = []; self.source = mock.Mock()
             def get_bus(self): return self.bus
             def get_by_name(self, _name): return self.source
             def set_property(self, *_args): pass
@@ -1112,21 +1108,16 @@ eval({json.dumps(script)});
                 self.states.append(state)
                 return Gst.StateChangeReturn.FAILURE if state == Gst.State.PLAYING else Gst.StateChangeReturn.SUCCESS
 
-        class Factory:
-            made = []
-            @classmethod
-            def make(cls, *_args):
-                pipeline = Pipeline(); cls.made.append(pipeline); return pipeline
+        made = []
 
         class Gst:
-            ElementFactory = Factory
             class State: NULL = "null"; PLAYING = "playing"; PAUSED = "paused"
             class StateChangeReturn: FAILURE = "failure"; SUCCESS = "success"
             @staticmethod
             def init(_value): pass
             @staticmethod
             def parse_launch(_description):
-                pipeline = Pipeline(); Factory.made.append(pipeline); return pipeline
+                pipeline = Pipeline(); made.append(pipeline); return pipeline
 
         for protocol, mime_type in (("", ""), ("hls", "audio/mpeg")):
             with self.subTest(protocol=protocol or "progressive"):
@@ -1134,7 +1125,7 @@ eval({json.dumps(script)});
                 self.assertFalse(player.play(
                     "https://example.invalid/audio", {"title": "Track"}, protocol, mime_type
                 ))
-                failed = Factory.made[-1]
+                failed = made[-1]
                 self.assertIsNone(player.current)
                 self.assertTrue(failed.bus.disconnected)
                 self.assertTrue(failed.bus.watch_removed)
@@ -1406,6 +1397,7 @@ eval({json.dumps(capture_script)});
             self.assertEqual(app.validate_waveform(invalid), [])
 
         player = object.__new__(app.GstPlayback)
+        player.hls_demand = None
         player.active = True
         player.playing = True
         player.state = "playing"
@@ -2290,7 +2282,7 @@ class CheckResultTest(unittest.TestCase):
 
     def test_missing_gstreamer_elements_name_every_package_to_install(self):
         app = load_module()
-        stock_omarchy = {"playbin3", "appsrc", "audioconvert", "audioresample"}
+        stock_omarchy = {"appsrc", "audioconvert", "audioresample"}
 
         packages = app.missing_gstreamer_packages(lambda name: name in stock_omarchy)
 
@@ -3133,6 +3125,199 @@ eval({json.dumps(app.api_request_capture_script())});
         self.assertNotIn("private-test-value", completed.stdout)
 
 
+class HlsFeedTest(unittest.TestCase):
+    """Playlists are read and downloaded by the plugin, so every address is checked."""
+    BASE = "https://cf-hls-media.sndcdn.com/"
+    PLAYLIST = """#EXTM3U
+#EXT-X-MAP:URI="init.mp4"
+#EXTINF:10.0,
+0.m4s
+#EXTINF:10.0,
+1.m4s
+#EXTINF:10.0,
+2.m4s
+#EXT-X-ENDLIST
+"""
+
+    def setUp(self):
+        import soundcloud.media as media
+        self.media = media
+        self.clock = 0.0
+
+    def read(self, text):
+        with mock.patch.object(self.media, "fetch_private_media", return_value=text.encode()):
+            return self.media.fetch_hls_playlist(self.BASE + "a.m3u8")
+
+    def test_segments_carry_their_start_and_the_track_length(self):
+        playlist = self.read(self.PLAYLIST)
+        self.assertEqual(playlist.init_uri, self.BASE + "init.mp4")
+        self.assertEqual([start for _uri, start in playlist.segments], [0.0, 10.0, 20.0])
+        self.assertEqual(playlist.duration, 30.0)
+        self.assertEqual([playlist.index_at(second) for second in (0, 9.9, 10, 25, 99)], [0, 0, 1, 2, 2])
+
+    def test_addresses_outside_soundclouds_media_hosts_are_refused(self):
+        for inside in ("1.m4s", "init.mp4"):
+            with self.subTest(replaced=inside), self.assertRaises(ValueError):
+                self.read(self.PLAYLIST.replace(inside, "https://example.com/x"))
+
+    def test_playlists_it_cannot_play_are_refused(self):
+        for line in ('#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://x"', "#EXT-X-BYTERANGE:100@0"):
+            with self.subTest(line=line), self.assertRaises(ValueError):
+                self.read(self.PLAYLIST.replace("#EXTINF:10.0,", line + "\n#EXTINF:10.0,", 1))
+
+    def test_track_length_covers_every_segment(self):
+        # GStreamer reports the length of the segment it is reading.
+        playback = self.media.GstPlayback(mock.Mock(), lambda: None)
+        self.addCleanup(playback.close)
+        playback.hls_demand = self.media.HlsDemand()
+        playback.hls_demand.track_seconds = 30.0
+        with mock.patch.object(playback, "_query_time", return_value=10.0):
+            self.assertEqual(playback.duration(), 30.0)
+
+    def feed(self, script, reject_once=None):
+        """Run the feeder; script(demand, step) answers each push or end-of-stream."""
+        gst = mock.Mock()
+        gst.SECOND = 1
+        gst.Buffer.new_allocate.side_effect = lambda *_args: mock.Mock()
+        playback = self.media.GstPlayback(gst, lambda: None)
+        self.addCleanup(playback.close)
+        demand = self.media.HlsDemand()
+        sent = []
+
+        def fetch(uri, _maximum, *, deadline, cancelled):
+            if self.clock > deadline:
+                raise TimeoutError
+            name = uri.removeprefix(self.BASE)
+            script(demand, "fetch " + name)
+            return self.PLAYLIST.encode() if name == "a.m3u8" else name.encode()
+
+        def emit(signal, buffer=None):
+            step = buffer.fill.call_args.args[1].decode() if buffer else signal
+            sent.append(step)
+            if step == reject_once:
+                sent.append("rejected")
+                threading.Timer(0, script, (demand, "rejected")).start()
+                return gst.FlowReturn.FLUSHING
+            # GStreamer answers from its own thread, after the push returns.
+            timer = threading.Timer(0, script, (demand, step))
+            timer.start()
+            self.addCleanup(timer.join)
+            return gst.FlowReturn.OK
+
+        source = mock.Mock()
+        source.emit.side_effect = emit
+        demand.want()
+        with mock.patch.object(self.media, "fetch_private_media", side_effect=fetch), \
+                mock.patch.object(self.media.time, "monotonic", side_effect=lambda: self.clock):
+            feeder = threading.Thread(
+                target=playback._feed_hls, args=(playback.generation, source, self.BASE + "a.m3u8", demand)
+            )
+            feeder.start()
+            feeder.join(5)
+        self.assertFalse(feeder.is_alive())
+        return sent
+
+    def test_a_track_longer_than_one_download_deadline_plays_to_its_end(self):
+        def script(demand, step):
+            if step.endswith(".m4s") and not step.startswith("fetch"):
+                self.clock += self.media.HLS_OPERATION_SECONDS
+                demand.want()
+            elif step == "end-of-stream":
+                demand.close()
+        self.assertEqual(self.feed(script), ["init.mp4", "0.m4s", "1.m4s", "2.m4s", "end-of-stream"])
+
+    def test_seeking_during_a_download_drops_it_and_continues_from_the_new_place(self):
+        def script(demand, step):
+            if step == "fetch 0.m4s":
+                demand.seek(25.0)
+                demand.want()
+            elif step == "2.m4s":
+                demand.close()
+        self.assertEqual(self.feed(script), ["init.mp4", "2.m4s"])
+
+    def test_data_refused_while_a_seek_starts_does_not_fail_the_track(self):
+        def script(demand, step):
+            if step == "rejected":
+                demand.seek(25.0)
+                demand.want()
+            elif step == "2.m4s":
+                demand.close()
+        self.assertEqual(
+            self.feed(script, reject_once="0.m4s"),
+            ["init.mp4", "0.m4s", "rejected", "init.mp4", "2.m4s"],
+        )
+
+
+class MediaRedirectTest(unittest.TestCase):
+    """A SoundCloud media host must not be able to send the player anywhere else."""
+
+    def test_no_stream_type_reaches_another_host(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import gi
+        gi.require_version("Gst", "1.0")
+        from gi.repository import Gst
+        import soundcloud.media as media
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args): pass
+
+        class Outside(Handler):
+            hits = []
+            def do_GET(self):
+                self.hits.append(self.path)
+                self.send_error(404)
+
+        class Allowed(Handler):
+            hits = []
+            def do_GET(self):
+                self.hits.append(self.path)
+                away = f"http://127.0.0.1:{outside.server_port}{self.path}"
+                body = b""
+                if self.path in {"/hls", "/disguised"}:
+                    target = "/segment" if self.path == "/hls" else away
+                    body = f"#EXTM3U\n#EXT-X-TARGETDURATION:9\n#EXTINF:9,\n{target}\n#EXT-X-ENDLIST\n".encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                else:
+                    self.send_response(302)
+                    self.send_header("Location", away)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        servers = [ThreadingHTTPServer(("127.0.0.1", 0), handler) for handler in (Outside, Allowed)]
+        outside, allowed = servers
+        for server in servers:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{allowed.server_port}"
+        validate = lambda uri: uri if uri.startswith(base) else None
+
+        for path, protocol, mime_type in (
+            ("/direct", "progressive", "audio/mpeg"),
+            ("/disguised", "progressive", "audio/mpeg"),
+            ("/hls", "hls", "audio/mpeg"),
+            ("/hls", "hls", "audio/mp4"),
+        ):
+            with self.subTest(path=path, mime_type=mime_type), \
+                    mock.patch.object(media, "validate_stream_uri", side_effect=validate):
+                Allowed.hits.clear()
+                failed = threading.Event()
+                playback = media.GstPlayback(Gst, lambda: None, lambda *_args: failed.set())
+                try:
+                    playback.play(base + path, {}, protocol, mime_type)
+                    if protocol == "hls":
+                        self.assertTrue(failed.wait(5))
+                    else:
+                        self.assertIsNotNone(playback.current.get_bus().timed_pop_filtered(
+                            5 * Gst.SECOND, Gst.MessageType.ERROR | Gst.MessageType.EOS))
+                finally:
+                    playback.close()
+                self.assertIn(path, Allowed.hits)
+                self.assertEqual(Outside.hits, [])
+
+
 class RelatedAutoplayTest(unittest.TestCase):
     PRELUDE = SearchAndPlayerHandoffTest.HARNESS_PRELUDE
     api_track = staticmethod(QueueLibraryAndMprisTest.api_track)
@@ -3648,28 +3833,6 @@ class ApplicationTest(unittest.TestCase):
         self.app.playback.current.seek_simple.assert_not_called()
         self.call_mpris("Seek", 20_000_000)
         self.assertEqual(self.app.playback.metadata["title"], "T2")
-
-    def test_a_long_hls_track_outlives_one_operation_deadline(self):
-        import soundcloud.media as media
-        clock = [0.0]
-
-        def fetch(_uri, _maximum, *, deadline, cancelled):
-            if clock[0] > deadline:
-                raise TimeoutError
-            return b"audio"
-
-        def play_out(_signal, *_buffer):
-            clock[0] += 30.0
-            return self.gst.FlowReturn.OK
-
-        source = mock.Mock()
-        source.emit.side_effect = play_out
-        playback = self.app.playback
-        with mock.patch.object(media, "fetch_private_media", side_effect=fetch), \
-                mock.patch.object(media, "hls_segment_urls", return_value=["a"] * 10), \
-                mock.patch.object(media.time, "monotonic", side_effect=lambda: clock[0]):
-            playback._feed_hls(playback.generation, source, "https://cf-hls-media.sndcdn.com/a.m3u8")
-        self.assertEqual(source.emit.call_args.args, ("end-of-stream",))
 
     def test_messages_from_other_pages_are_ignored(self):
         self.play_from_likes(1)

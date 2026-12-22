@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import concurrent.futures
 import json
+import re
 import threading
 import time
+from dataclasses import dataclass
 from http.client import HTTPException
 from typing import cast
 from urllib.parse import urljoin, urlparse
@@ -163,30 +165,103 @@ def fetch_private_media(
         raise ValueError("media response too large")
     return bytes(data)
 
-def hls_segment_urls(
+@dataclass(frozen=True)
+class HlsPlaylist:
+    init_uri: str | None
+    # Each segment's address and the second of the track it starts at.
+    segments: list[tuple[str, float]]
+    duration: float
+
+    def index_at(self, seconds: float) -> int:
+        started = [i for i, (_uri, start) in enumerate(self.segments) if start <= seconds]
+        return started[-1] if started else 0
+
+def fetch_hls_playlist(
     uri: str,
     depth: int = 0,
     *,
     deadline: float | None = None,
     cancelled=lambda: False,
-) -> list[str]:
+) -> HlsPlaylist:
     if depth > 2:
         raise ValueError("nested HLS playlist")
     text = fetch_private_media(
-        uri, 512 * 1024, deadline=deadline, cancelled=cancelled
+        uri, MAX_HLS_PLAYLIST_BYTES, deadline=deadline, cancelled=cancelled
     ).decode("utf-8")
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     media_lines = [line for line in lines if not line.startswith("#")]
     if not media_lines:
         raise ValueError("empty HLS playlist")
-    resolved = [urljoin(uri, line) for line in media_lines]
     if any(line.startswith("#EXT-X-STREAM-INF") for line in lines):
-        return hls_segment_urls(
-            resolved[0], depth + 1, deadline=deadline, cancelled=cancelled
+        return fetch_hls_playlist(
+            urljoin(uri, media_lines[0]), depth + 1, deadline=deadline, cancelled=cancelled
         )
-    if len(resolved) > 4096 or any(validate_stream_uri(value) is None for value in resolved):
+    init_uri = None
+    segments = []
+    start = duration = 0.0
+    for line in lines:
+        if line.startswith("#EXTINF:"):
+            duration = float(line.removeprefix("#EXTINF:").split(",")[0])
+        elif line.startswith("#EXT-X-MAP:"):
+            match = re.search(r'URI="([^"]+)"', line)
+            if match is None or init_uri is not None:
+                raise ValueError("unsupported HLS initialization")
+            init_uri = urljoin(uri, match[1])
+        elif line.startswith("#EXT-X-KEY:") and "METHOD=NONE" not in line:
+            raise ValueError("encrypted HLS playlist")
+        elif not line.startswith("#"):
+            segments.append((urljoin(uri, line), start))
+            start += duration
+        if "BYTERANGE" in line and line.startswith("#"):
+            raise ValueError("unsupported HLS byte range")
+    addresses = [address for address, _start in segments] + ([init_uri] if init_uri else [])
+    if len(segments) > MAX_HLS_SEGMENTS or any(
+        validate_stream_uri(address) is None for address in addresses
+    ):
         raise ValueError("invalid HLS segments")
-    return resolved
+    return HlsPlaylist(init_uri, segments, start)
+
+class HlsDemand:
+    """What an appsrc asks for, handed from GStreamer's threads to the feeding thread."""
+
+    def __init__(self):
+        self._changed = threading.Condition()
+        self._wanted = False
+        self._closed = False
+        self._seek_seconds: float | None = None
+        self.track_seconds = 0.0
+
+    def want(self) -> None:
+        with self._changed:
+            self._wanted = True
+            self._changed.notify()
+
+    def seek(self, seconds: float) -> None:
+        with self._changed:
+            self._seek_seconds = seconds
+            # appsrc drops what is queued after a seek, then asks again.
+            self._wanted = False
+            self._changed.notify()
+
+    def close(self) -> None:
+        with self._changed:
+            self._closed = True
+            self._changed.notify()
+
+    def wait(self) -> tuple[bool, float | None]:
+        """Block until data is wanted. Returns (still open, newly sought second)."""
+        with self._changed:
+            self._changed.wait_for(lambda: self._closed or self._wanted)
+            sought, self._seek_seconds = self._seek_seconds, None
+            self._wanted = False
+            return not self._closed, sought
+
+    def deliver(self, push) -> bool:
+        """Run push unless a seek or close made its data stale. Returns whether it was taken."""
+        with self._changed:
+            if self._closed or self._seek_seconds is not None:
+                return False
+            return push()
 
 def soundcloud_api_request(method: str, path: str, token: str, maximum: int = 256 * 1024) -> object:
     """Call SoundCloud's private web API directly with the signed-in session token."""
@@ -228,6 +303,7 @@ class GstPlayback:
         self.volume = 1.0
         self.ended = False
         self.bus_watches = {}
+        self.hls_demand: HlsDemand | None = None
         self.hls_executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=HLS_MAX_WORKERS,
             thread_name_prefix="soundcloud-hls",
@@ -264,6 +340,9 @@ class GstPlayback:
         self.generation += 1
         previous = self.current
         self.current = None
+        if self.hls_demand is not None:
+            self.hls_demand.close()
+            self.hls_demand = None
         if previous is None:
             return
         watch = self.bus_watches.pop(id(previous), None)
@@ -326,21 +405,36 @@ class GstPlayback:
         self.has_started = False
         self.ended = False
         self.state = "buffering"
-        if protocol == "hls" and mime_type == "audio/mpeg":
-            return self._play_hls(uri)
-        pipeline = self.Gst.ElementFactory.make(
-            "playbin3", f"omarchy-soundcloud-player-{self.generation}"
-        )
-        if pipeline is None:
+        # A fixed chain per format: GStreamer's own HLS player and playbin follow
+        # redirects and playlist links to any host.
+        source_element = HLS_SOURCE if protocol == "hls" else PROGRESSIVE_SOURCE
+        decoder = MP4_DECODER if mime_type == "audio/mp4" else MP3_DECODER
+        try:
+            pipeline = self.Gst.parse_launch(
+                f"{source_element} ! {decoder} ! audioconvert ! audioresample ! "
+                f"volume name=volume volume={self.volume!r} ! autoaudiosink"
+            )
+        except Exception:
             return self._fail("SoundCloud could not initialize audio playback")
+        source = pipeline.get_by_name("source")
         self.current = pipeline
         self._watch_bus(pipeline, self.generation)
-        pipeline.set_property("uri", uri)
-        pipeline.set_property("volume", self.volume)
-        result = pipeline.set_state(self.Gst.State.PLAYING)
-        if result == self.Gst.StateChangeReturn.FAILURE:
+        if protocol == "hls":
+            if not self.hls_slots.acquire(blocking=False):
+                self._stop_current()
+                return self._fail("SoundCloud playback is busy")
+            demand = self.hls_demand = HlsDemand()
+            source.connect("need-data", lambda *_args: demand.want())
+            source.connect("seek-data", lambda _source, time_ns: demand.seek(time_ns / self.Gst.SECOND) or True)
+        else:
+            source.set_property("location", uri)
+        if pipeline.set_state(self.Gst.State.PLAYING) == self.Gst.StateChangeReturn.FAILURE:
+            if protocol == "hls":
+                self.hls_slots.release()
             self._stop_current()
             return self._fail("SoundCloud could not play this track", track_unavailable=True)
+        if protocol == "hls":
+            self.hls_executor.submit(self._feed_hls_bounded, self.generation, source, uri, demand)
         return True
 
     def _fail(self, message: str, track_unavailable: bool = False) -> bool:
@@ -351,61 +445,59 @@ class GstPlayback:
         self.on_change()
         return False
 
-    def _play_hls(self, uri: str) -> bool:
+    def _feed_hls_bounded(self, generation: int, source, uri: str, demand: HlsDemand) -> None:
         try:
-            pipeline = self.Gst.parse_launch(
-                "appsrc name=source format=time is-live=false block=true "
-                "caps=audio/mpeg,mpegversion=1,layer=3 ! mpegaudioparse ! "
-                "mpg123audiodec ! audioconvert ! audioresample ! "
-                f"volume name=volume volume={self.volume!r} ! autoaudiosink"
-            )
-        except Exception:
-            return self._fail("SoundCloud could not initialize audio playback")
-        source = pipeline.get_by_name("source")
-        if source is None:
-            return self._fail("SoundCloud could not initialize audio playback")
-        self.current = pipeline
-        self._watch_bus(pipeline, self.generation)
-        generation = self.generation
-        if pipeline.set_state(self.Gst.State.PLAYING) == self.Gst.StateChangeReturn.FAILURE:
-            self._stop_current()
-            return self._fail("SoundCloud could not initialize audio playback")
-        if not self.hls_slots.acquire(blocking=False):
-            self._stop_current()
-            return self._fail("SoundCloud playback is busy")
-        self.hls_executor.submit(self._feed_hls_bounded, generation, source, uri)
-        return True
-
-    def _feed_hls_bounded(self, generation: int, source, uri: str) -> None:
-        try:
-            self._feed_hls(generation, source, uri)
+            self._feed_hls(generation, source, uri, demand)
         finally:
             self.hls_slots.release()
 
-    def _feed_hls(self, generation: int, source, uri: str) -> None:
-        # Pushing audio blocks for as long as it plays, so only fetches are timed.
-        fetch_deadline = lambda: time.monotonic() + HLS_OPERATION_SECONDS
-        try:
-            total_bytes = 0
-            cancelled = lambda: generation != self.generation
-            for segment in hls_segment_urls(uri, deadline=fetch_deadline(), cancelled=cancelled):
-                if generation != self.generation:
-                    return
-                data = fetch_private_media(
-                    segment,
-                    4 * 1024 * 1024,
-                    deadline=fetch_deadline(),
-                    cancelled=cancelled,
-                )
-                total_bytes += len(data)
-                if total_bytes > 128 * 1024 * 1024:
-                    raise ValueError("track stream too large")
+    def _feed_hls(self, generation: int, source, uri: str, demand: HlsDemand) -> None:
+        cancelled = lambda: generation != self.generation
+
+        # Waiting for demand lasts as long as the audio plays, so only fetches are timed.
+        def fetch(address: str) -> bytes:
+            return fetch_private_media(
+                address,
+                4 * 1024 * 1024,
+                deadline=time.monotonic() + HLS_OPERATION_SECONDS,
+                cancelled=cancelled,
+            )
+
+        def push(parts: list[bytes], start: float) -> bool:
+            for data in parts:
                 buffer = self.Gst.Buffer.new_allocate(None, len(data), None)
                 buffer.fill(0, data)
-                if source.emit("push-buffer", buffer) != self.Gst.FlowReturn.OK:
+                buffer.pts = int(start * self.Gst.SECOND)
+                result = source.emit("push-buffer", buffer)
+                if result == self.Gst.FlowReturn.FLUSHING:
+                    return False
+                if result != self.Gst.FlowReturn.OK:
                     raise RuntimeError("audio pipeline rejected data")
-            if generation == self.generation:
-                source.emit("end-of-stream")
+            return True
+
+        try:
+            playlist = fetch_hls_playlist(
+                uri, deadline=time.monotonic() + HLS_OPERATION_SECONDS, cancelled=cancelled
+            )
+            demand.track_seconds = playlist.duration
+            init = [fetch(playlist.init_uri)] if playlist.init_uri else []
+            index = 0
+            needs_init = True
+            while True:
+                still_open, sought = demand.wait()
+                if not still_open:
+                    return
+                if sought is not None:
+                    index = playlist.index_at(sought)
+                    needs_init = True
+                if index == len(playlist.segments):
+                    demand.deliver(lambda: source.emit("end-of-stream"))
+                    continue
+                address, start = playlist.segments[index]
+                parts = (init if needs_init else []) + [fetch(address)]
+                if demand.deliver(lambda: push(parts, start)):
+                    index += 1
+                    needs_init = False
         except (OSError, RuntimeError, TimeoutError, UnicodeError, ValueError,
                 concurrent.futures.CancelledError):
             if generation == self.generation:
@@ -434,9 +526,7 @@ class GstPlayback:
     def seek(self, ratio: float) -> bool:
         if not self.active:
             return False
-        duration = self._query_time("query_duration")
-        if duration <= 0:
-            duration = float(self.metadata.get("durationMs", 0) or 0) / 1000
+        duration = self.duration()
         if duration <= 0:
             return False
         return bool(self.current.seek_simple(
@@ -444,6 +534,14 @@ class GstPlayback:
             self.Gst.SeekFlags.FLUSH | self.Gst.SeekFlags.KEY_UNIT,
             int(duration * max(0.0, min(1.0, ratio)) * self.Gst.SECOND),
         ))
+
+    def duration(self) -> float:
+        # GStreamer only knows the length of the HLS segment it is reading.
+        measured = (
+            self.hls_demand.track_seconds if self.hls_demand
+            else self._query_time("query_duration")
+        )
+        return measured or float(self.metadata.get("durationMs", 0) or 0) / 1000
 
     def _query_time(self, method: str) -> float:
         try:
@@ -467,9 +565,7 @@ class GstPlayback:
                 "waveform": [],
                 **({"error": self.error} if self.error else {}),
             }
-        duration = self._query_time("query_duration")
-        if duration <= 0:
-            duration = float(self.metadata.get("durationMs", 0) or 0) / 1000
+        duration = self.duration()
         return {
             "playerPresent": True,
             "playbackState": self.state,

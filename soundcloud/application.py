@@ -613,7 +613,6 @@ def build_application(show_on_start: bool = False):
             return bool(self.restored) and not self._page_is_current()
 
         def _restart_track(self, done):
-            # MP3 over HLS plays through appsrc, which cannot seek.
             if self.playback.seek(0.0):
                 done(True)
             else:
@@ -699,7 +698,7 @@ def build_application(show_on_start: bool = False):
 
         def _playback_changed(self):
             if self.pending_seek and self.playback.playing:
-                duration = self.playback._query_time("query_duration")
+                duration = self.playback.duration()
                 if duration > 0:
                     self.playback.seek(min(1.0, self.pending_seek / duration))
                 self.pending_seek = 0.0

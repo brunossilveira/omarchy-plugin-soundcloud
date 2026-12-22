@@ -37,6 +37,14 @@ CLIENT_IDLE_SECONDS = 60.0
 SEND_TIMEOUT_SECONDS = 0.1
 HLS_MAX_WORKERS = 2
 HLS_OPERATION_SECONDS = 45.0
+MAX_HLS_SEGMENTS = 4096
+# A signed segment address is several hundred bytes, and long sets have over a thousand.
+MAX_HLS_PLAYLIST_BYTES = 4 * 1024 * 1024
+# min-percent makes appsrc ask for the next segment while the last one still plays.
+HLS_SOURCE = "appsrc name=source format=time stream-type=seekable min-percent=50"
+PROGRESSIVE_SOURCE = "souphttpsrc name=source automatic-redirect=false"
+MP3_DECODER = "mpegaudioparse ! mpg123audiodec"
+MP4_DECODER = "qtdemux ! aacparse ! avdec_aac"
 ARTWORK_HOSTS = {"i1.sndcdn.com"}
 MAX_WAVEFORM_BARS = 200
 # SoundCloud's bot protection (DataDome) shows its captcha in an iframe from here.
@@ -108,8 +116,8 @@ PLAYER_STATE_BYTES = 1024 * 1024
 
 GSTREAMER_PACKAGE_ELEMENTS = (
     ("gst-plugins-good", (
-        "playbin3", "appsrc", "mpegaudioparse", "mpg123audiodec",
-        "audioconvert", "audioresample", "autoaudiosink", "hlsdemux2", "souphttpsrc",
+        "appsrc", "mpegaudioparse", "mpg123audiodec", "qtdemux", "aacparse",
+        "audioconvert", "audioresample", "autoaudiosink", "souphttpsrc",
     )),
     ("gst-libav", ("avdec_aac",)),
 )

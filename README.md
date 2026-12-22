@@ -186,8 +186,8 @@ the authenticated web app's private JSON APIs through an isolated WebKit view.
 Selecting a track resolves its stable track ID to a short-lived media URL for the
 local GStreamer player. These private API schemas can change without notice.
 
-Tracks that SoundCloud only serves as MP3 over HLS cannot be seeked: they resume
-from the beginning, and the waveform cannot jump within them.
+The player only downloads audio from SoundCloud's media hosts. It refuses redirects, and
+it checks every address in a stream's playlist before fetching it.
 
 - **History** shows what SoundCloud has recorded. In testing, tracks played in this
   plugin did not appear in SoundCloud's history, so they are missing from the History list
