@@ -3,6 +3,7 @@ import Quickshell
 import Quickshell.Io
 import qs.Ui
 import qs.Commons
+import qs.Commons as Commons
 import "SoundCloudModel.js" as SoundCloudModel
 
 BarWidget {
@@ -28,20 +29,41 @@ BarWidget {
   property bool selectionBusy: false
   property int activeSelectionRequestId: 0
   property string selectedTab: "home"
+  property string lastLibraryTab: "likes"
   property var tracks: []
   property var homeTracks: []
   property var feedTracks: []
+  property var searchTracks: []
+  property string searchKind: "tracks"
+  property var likesTracks: []
+  property var historyTracks: []
+  property var openedCollection: null
+  property var mixesRows: []
+  property bool mixesPending: false
+  property bool mixesLoaded: false
+  property var collectionTracks: []
+  property int activeCollectionRequestId: 0
+  readonly property bool collectionPending: activeCollectionRequestId > 0
+  property real volume: 1
+  property string searchQuery: ""
+  property int activeSearchRequestId: 0
+  readonly property bool searchPending: activeSearchRequestId > 0
   property var trackArtworkData: ({})
   property var trackArtworkPending: ({})
   property bool tracksLoading: false
   property bool homeLoadMorePending: false
   property bool feedLoadMorePending: false
-  readonly property bool loadMorePending: selectedTab === "home"
-    ? homeLoadMorePending : feedLoadMorePending
+  property bool likesLoadMorePending: false
+  property bool historyLoadMorePending: false
+  readonly property bool loadMorePending: isPagedTab(selectedTab) && loadMorePendingFor(selectedTab)
   property bool homeHasMore: true
   property bool feedHasMore: true
+  property bool likesHasMore: true
+  property bool historyHasMore: true
   property int homeLoadMoreAtCount: 0
   property int feedLoadMoreAtCount: 0
+  property int likesLoadMoreAtCount: 0
+  property int historyLoadMoreAtCount: 0
   property int trackLoadAttempts: 0
   property bool tracksRequestPending: false
   property int nextRequestId: 1
@@ -55,6 +77,7 @@ BarWidget {
   property string socketBuffer: ""
   readonly property int maxSocketFrameChars: 524288
   property bool hasTrack: title !== ""
+  readonly property bool signedIn: running && loggedIn
   readonly property var activeSocket: socketLoader.item
   readonly property bool backendConnected: !!(activeSocket && activeSocket.connected)
 
@@ -76,8 +99,10 @@ BarWidget {
 
   function open() {
     popupOpen = true
+    if (selectedTab === "search") focusSearchField()
     if (!backendConnected) startBackend(false)
     else if (tracks.length === 0) selectTab(selectedTab)
+    else if (isAccountTab(selectedTab)) refreshTracks()
   }
 
   function close() { popupOpen = false }
@@ -97,12 +122,78 @@ BarWidget {
     if (launcherProcess.running) return
     backendWanted = true
     launchingBackend = true
+    reconnectAttempt = 0
     socketProbePending = true
     launcherProcess.command = ["/usr/bin/python3", "-I", helperPath, showWindow ? "launch" : "ensure"]
     launcherProcess.running = true
   }
 
+  function isPageTab(tab) { return tab === "home" || tab === "feed" }
+
+  function isAccountTab(tab) { return tab === "likes" || tab === "history" }
+
+  function isLibraryTab(tab) { return isAccountTab(tab) || tab === "mixes" }
+
+  // Lists that load more as you scroll.
+  function isPagedTab(tab) { return isPageTab(tab) || isAccountTab(tab) }
+
+  function tracksFor(tab) {
+    return tab === "home" ? homeTracks : (tab === "likes" ? likesTracks
+      : (tab === "history" ? historyTracks : feedTracks))
+  }
+
+  function loadMorePendingFor(tab) {
+    return tab === "home" ? homeLoadMorePending : (tab === "likes" ? likesLoadMorePending
+      : (tab === "history" ? historyLoadMorePending : feedLoadMorePending))
+  }
+
+  function loadMoreAtCountFor(tab) {
+    return tab === "home" ? homeLoadMoreAtCount : (tab === "likes" ? likesLoadMoreAtCount
+      : (tab === "history" ? historyLoadMoreAtCount : feedLoadMoreAtCount))
+  }
+
+  function hasMoreFor(tab) {
+    return tab === "home" ? homeHasMore : (tab === "likes" ? likesHasMore
+      : (tab === "history" ? historyHasMore : feedHasMore))
+  }
+
+  function setLoadMoreAtCount(tab, count) {
+    if (tab === "home") homeLoadMoreAtCount = count
+    else if (tab === "feed") feedLoadMoreAtCount = count
+    else if (tab === "likes") likesLoadMoreAtCount = count
+    else if (tab === "history") historyLoadMoreAtCount = count
+  }
+
+  function setHasMore(tab, hasMore) {
+    if (tab === "home") homeHasMore = hasMore
+    else if (tab === "feed") feedHasMore = hasMore
+    else if (tab === "likes") likesHasMore = hasMore
+    else if (tab === "history") historyHasMore = hasMore
+  }
+
+  // The list a played track belongs to; the backend queues it for next/previous.
+  function listSource() {
+    if (collectionOpenIn(selectedTab)) return "collection"
+    return selectedTab
+  }
+
+  // Search and Mixes each drill into a playlist, artist, or mix.
+  function collectionOpenIn(tab) { return !!openedCollection && openedCollection.tab === tab }
+
+  // Track lists (not playlist/artist/mix rows) can be shuffled.
+  readonly property bool canShuffle: tracks.length > 1 && !tracks[0].collection
+    && (isPagedTab(selectedTab) || collectionOpenIn(selectedTab)
+      || (selectedTab === "search" && searchKind === "tracks"))
+
+  function shuffleCurrentList() {
+    if (!canShuffle || !backendConnected) return
+    lastError = ""
+    actionBusy = true
+    if (sendCommand("shuffle:" + listSource(), "action") === 0) actionBusy = false
+  }
+
   function refreshTracks() {
+    if (!isPagedTab(selectedTab)) return
     if (!popupOpen || tracksRequestPending || !backendConnected || !running || !loggedIn) return
     tracksLoading = true
     trackLoadAttempts += 1
@@ -110,17 +201,180 @@ BarWidget {
   }
 
   function selectTab(tab) {
+    if (isLibraryTab(tab)) lastLibraryTab = tab
+    if (tab === "search") {
+      selectedTab = tab
+      tracks = collectionOpenIn("search") ? collectionTracks : searchTracks
+      tracksLoading = collectionOpenIn("search") ? collectionPending : searchPending
+      if (!collectionOpenIn("search")) focusSearchField()
+      return
+    }
+    if (tab === "mixes") {
+      selectedTab = tab
+      tracks = collectionOpenIn("mixes") ? collectionTracks : mixesRows
+      tracksLoading = collectionOpenIn("mixes") ? collectionPending : (mixesPending || !mixesLoaded)
+      if (!mixesLoaded && !mixesPending) loadMixes()
+      return
+    }
     selectedTab = tab
-    tracks = tab === "home" ? homeTracks : feedTracks
+    tracks = tracksFor(tab)
     tracksLoading = true
     trackLoadAttempts = 0
-    runAction(tab)
+    lastError = ""
+    if (isPageTab(tab)) runAction(tab)
     refreshTracks()
   }
 
+  // The popup only gets keyboard focus once its focus grab is active, which
+  // can land after the click that selected the tab. Keep retrying briefly
+  // until the field actually holds focus.
+  function focusSearchField() {
+    searchFocusTimer.attempts = 0
+    searchFocusTimer.restart()
+  }
+
+  function runSearch(text) {
+    var query = String(text || "").trim()
+    if (query === "" || !backendConnected || !running || !loggedIn) return
+    searchQuery = query
+    if (collectionOpenIn("search")) openedCollection = null
+    lastError = ""
+    var prefix = searchKind === "playlists" ? "search-playlists:"
+      : (searchKind === "users" ? "search-users:" : "search:")
+    activeSearchRequestId = sendCommand(prefix + query, "search")
+    if (selectedTab === "search") {
+      tracks = []
+      tracksLoading = searchPending
+    }
+  }
+
+  function setSearchKind(kind) {
+    if (searchKind === kind) return
+    searchKind = kind
+    if (searchQuery !== "") runSearch(searchQuery)
+    else focusSearchField()
+  }
+
+  function applySearchResult(message) {
+    if (!SoundCloudModel.isCurrentSelectionResponse(activeSearchRequestId, message.id)) return
+    activeSearchRequestId = 0
+    if (searchKind === "tracks") {
+      searchTracks = Array.isArray(message.tracks) ? message.tracks.slice(0, 100) : []
+    } else {
+      searchTracks = collectionRows(message.collections)
+    }
+    if (message.ok !== true) lastError = String(message.error || "SoundCloud search failed")
+    if (selectedTab === "search" && !collectionOpenIn("search")) {
+      tracks = searchTracks
+      tracksLoading = false
+      trackList.contentY = trackList.originY
+    }
+  }
+
+  // Playlists, artists, and mixes open into their tracks when clicked.
+  function collectionRows(collections) {
+    var rows = []
+    var items = Array.isArray(collections) ? collections : []
+    for (var index = 0; index < items.length && index < 50; index++) {
+      var item = items[index]
+      rows.push({
+        collection: true, kind: String(item.kind || ""), id: Number(item.id) || 0,
+        title: String(item.title || ""), artist: String(item.subtitle || ""),
+        artworkId: String(item.artworkId || "")
+      })
+    }
+    return rows
+  }
+
+  function loadMixes(command) {
+    if (mixesPending || !backendConnected || !running || !loggedIn) return
+    mixesPending = true
+    if (selectedTab === "mixes" && !collectionOpenIn("mixes")) tracksLoading = true
+    if (sendCommand(command || "mixes", "mixes") === 0) {
+      mixesPending = false
+      if (selectedTab === "mixes") tracksLoading = false
+    }
+  }
+
+  function applyMixesResult(message) {
+    mixesPending = false
+    if (message.ok === true) {
+      mixesLoaded = true
+      mixesRows = collectionRows(message.collections)
+    } else {
+      lastError = String(message.error || "SoundCloud could not load your mixes")
+    }
+    if (selectedTab === "mixes" && !collectionOpenIn("mixes")) {
+      tracks = mixesRows
+      tracksLoading = false
+    }
+  }
+
+  function openCollection(row) {
+    if (!row || !row.collection || !(row.id > 0)) return
+    openedCollection = { kind: row.kind, id: row.id, title: row.title, tab: selectedTab }
+    collectionTracks = []
+    lastError = ""
+    tracks = collectionTracks
+    activeCollectionRequestId = sendCommand("open:" + row.kind + ":" + row.id, "collection")
+    tracksLoading = collectionPending
+  }
+
+  function closeCollection() {
+    openedCollection = null
+    activeCollectionRequestId = 0
+    if (selectedTab === "search") {
+      tracks = searchTracks
+      tracksLoading = searchPending
+    } else if (selectedTab === "mixes") {
+      tracks = mixesRows
+      tracksLoading = mixesPending
+    }
+  }
+
+  function applyCollectionResult(message) {
+    if (!openedCollection
+        || !SoundCloudModel.isCurrentSelectionResponse(activeCollectionRequestId, message.id)) return
+    activeCollectionRequestId = 0
+    collectionTracks = Array.isArray(message.tracks) ? message.tracks.slice(0, 100) : []
+    if (message.ok !== true) lastError = String(message.error || "SoundCloud could not open this")
+    if (selectedTab === openedCollection.tab) {
+      tracks = collectionTracks
+      tracksLoading = false
+      trackList.contentY = trackList.originY
+    }
+  }
+
+  function refreshCurrentList() {
+    lastError = ""
+    if (isPageTab(selectedTab)) {
+      tracksLoading = true
+      trackLoadAttempts = 0
+      sendCommand("refresh:" + selectedTab, "refresh")
+      trackReloadTimer.restart()
+    } else if (isAccountTab(selectedTab)) {
+      tracksRequestPending = sendCommand("refresh:" + selectedTab, "tracks:" + selectedTab) > 0
+    } else if (collectionOpenIn(selectedTab)) {
+      openCollection({ collection: true, kind: openedCollection.kind,
+        id: openedCollection.id, title: openedCollection.title })
+    } else if (selectedTab === "mixes") {
+      loadMixes("refresh:mixes")
+    } else if (searchQuery !== "") {
+      runSearch(searchQuery)
+    }
+  }
+
+  function setVolume(value) {
+    var next = Math.max(0, Math.min(1, Number(value)))
+    if (!isFinite(next)) return
+    volume = Math.round(next * 100) / 100
+    volumeSendTimer.restart()
+  }
+
   function loadMoreTracks(yPosition, heightRatio, atEnd, userInitiated) {
-    var requestedCount = selectedTab === "home" ? homeLoadMoreAtCount : feedLoadMoreAtCount
-    var hasMore = selectedTab === "home" ? homeHasMore : feedHasMore
+    if (!isPagedTab(selectedTab)) return
+    var requestedCount = loadMoreAtCountFor(selectedTab)
+    var hasMore = hasMoreFor(selectedTab)
     if (!backendConnected || !running || !loggedIn
         || !SoundCloudModel.shouldLoadMoreTracks({
           userInitiated: userInitiated,
@@ -132,13 +386,8 @@ BarWidget {
           requestedCount: requestedCount,
           pending: loadMorePending
         })) return
-    if (selectedTab === "home") {
-      homeLoadMorePending = true
-      homeLoadMoreAtCount = tracks.length
-    } else {
-      feedLoadMorePending = true
-      feedLoadMoreAtCount = tracks.length
-    }
+    setLoadMorePending(selectedTab, true)
+    setLoadMoreAtCount(selectedTab, tracks.length)
     if (sendCommand("load-more:" + selectedTab, "load-more:" + selectedTab) === 0) {
       setLoadMorePending(selectedTab, false)
     }
@@ -147,10 +396,12 @@ BarWidget {
   function setLoadMorePending(sourceTab, pending) {
     if (sourceTab === "home") homeLoadMorePending = pending
     else if (sourceTab === "feed") feedLoadMorePending = pending
+    else if (sourceTab === "likes") likesLoadMorePending = pending
+    else if (sourceTab === "history") historyLoadMorePending = pending
   }
 
   function applyTracks(result, sourceTab) {
-    var cached = sourceTab === "home" ? homeTracks : feedTracks
+    var cached = tracksFor(sourceTab)
     var applied = SoundCloudModel.applyTrackResult(cached, result)
     var previousContentY = selectedTab === sourceTab && result && result.reset !== true
       ? SoundCloudModel.contentYAfterTrackUpdate(
@@ -159,6 +410,8 @@ BarWidget {
     if (!result || result.pending !== true) {
       if (sourceTab === "home") homeTracks = applied.tracks
       else if (sourceTab === "feed") feedTracks = applied.tracks
+      else if (sourceTab === "likes") likesTracks = applied.tracks
+      else if (sourceTab === "history") historyTracks = applied.tracks
     }
     if (selectedTab === sourceTab) tracks = applied.tracks
     if (previousContentY !== null) {
@@ -170,19 +423,15 @@ BarWidget {
       })
     }
     if (result && result.hasMore === false) {
-      if (sourceTab === "home") homeHasMore = false
-      else if (sourceTab === "feed") feedHasMore = false
+      setHasMore(sourceTab, false)
     } else if (result && result.reset === true) {
-      if (sourceTab === "home") {
-        homeHasMore = true
-        homeLoadMoreAtCount = 0
-      } else if (sourceTab === "feed") {
-        feedHasMore = true
-        feedLoadMoreAtCount = 0
-      }
+      setHasMore(sourceTab, true)
+      setLoadMoreAtCount(sourceTab, 0)
     }
-    if (result && result.error) lastError = String(result.error)
-    if (selectedTab === sourceTab) tracksLoading = applied.loading
+    if (selectedTab === sourceTab) {
+      if (result && result.error) lastError = String(result.error)
+      tracksLoading = applied.loading
+    }
   }
 
   function requestTrackArtwork(artworkId) {
@@ -207,7 +456,7 @@ BarWidget {
   function commandValue(action, value) {
     if (action === "launch") return "show"
     if (action === "seek") return "seek:" + String(value)
-    if (action === "play") return "play:" + String(value)
+    if (action === "play") return "play-in:" + listSource() + ":" + String(value)
     return action
   }
 
@@ -236,9 +485,11 @@ BarWidget {
     reconnectAttempt = 0
     sendCommand("subscribe", "subscribe")
     sendCommand("status", "status")
-    if (popupOpen && running && loggedIn) {
+    if (popupOpen && running && loggedIn && isPageTab(selectedTab)) {
       sendCommand(selectedTab, "action")
       trackReloadTimer.restart()
+    } else if (popupOpen && loggedIn) {
+      selectTab(selectedTab)
     }
   }
 
@@ -249,6 +500,23 @@ BarWidget {
     tracksRequestPending = false
     homeLoadMorePending = false
     feedLoadMorePending = false
+    activeSearchRequestId = 0
+    likesLoadMorePending = false
+    historyLoadMorePending = false
+    homeLoadMoreAtCount = 0
+    feedLoadMoreAtCount = 0
+    likesLoadMoreAtCount = 0
+    historyLoadMoreAtCount = 0
+    mixesPending = false
+    activeCollectionRequestId = 0
+    // Another daemon does not know these lists, so it could not queue them.
+    mixesLoaded = false
+    mixesRows = []
+    openedCollection = null
+    collectionTracks = []
+    searchQuery = ""
+    searchTracks = []
+    if (!isPagedTab(selectedTab)) tracks = []
     trackArtworkPending = ({})
     tracksLoading = false
     trackLoadAttempts = 0
@@ -324,6 +592,8 @@ BarWidget {
     loggedIn = state.loggedIn === true || (root.loggedIn && !reportsLoggedOut)
     if (state.error) lastError = String(state.error)
     playbackState = String(state.playbackState || (state.playing === true ? "playing" : "idle"))
+    if (typeof state.volume === "number" && isFinite(state.volume) && !volumeSendTimer.running)
+      volume = Math.max(0, Math.min(1, state.volume))
     if (selectionBusy && !SoundCloudModel.selectionIsPending(playbackState)) {
       selectionBusy = false
       activeSelectionRequestId = 0
@@ -349,8 +619,8 @@ BarWidget {
       artist = String(state.artist || "").slice(0, 256)
       waveformLevels = Array.isArray(state.waveform) ? state.waveform : []
     }
-    if (popupOpen && loggedIn && !wasLoggedIn && tracks.length === 0) {
-      sendCommand(selectedTab, "action")
+    if (popupOpen && loggedIn && !wasLoggedIn && tracks.length === 0 && isPagedTab(selectedTab)) {
+      if (isPageTab(selectedTab)) sendCommand(selectedTab, "action")
       trackReloadTimer.restart()
     }
   }
@@ -375,11 +645,10 @@ BarWidget {
       var messageSource = String(message.source || "")
       setLoadMorePending(messageSource, false)
       if (message.error && Number(message.addedCount || 0) === 0) {
-        if (messageSource === "home") homeLoadMoreAtCount = 0
-        else if (messageSource === "feed") feedLoadMoreAtCount = 0
+        setLoadMoreAtCount(messageSource, 0)
       }
       applyTracks(message, messageSource)
-      if (message.cached !== true) trackLoadAttempts = 50
+      if (message.cached !== true && messageSource === selectedTab) trackLoadAttempts = 50
       return
     }
     if (message.type !== "response") return
@@ -402,17 +671,10 @@ BarWidget {
       var requestedSource = kind.substring(10)
       if (message.started !== true) {
         setLoadMorePending(requestedSource, false)
-        if (requestedSource === "home") homeLoadMoreAtCount = 0
-        else if (requestedSource === "feed") feedLoadMoreAtCount = 0
+        setLoadMoreAtCount(requestedSource, 0)
       }
-      if (message.hasMore === false) {
-        if (requestedSource === "home") homeHasMore = false
-        else if (requestedSource === "feed") feedHasMore = false
-      }
-      if (message.ok !== true) {
-        if (requestedSource === "home") homeLoadMoreAtCount = 0
-        else if (requestedSource === "feed") feedLoadMoreAtCount = 0
-      }
+      if (message.hasMore === false) setHasMore(requestedSource, false)
+      if (message.ok !== true) setLoadMoreAtCount(requestedSource, 0)
     } else if (kind && kind.indexOf("artwork:") === 0) {
       var artworkId = kind.substring(8)
       var pendingArtwork = Object.assign({}, trackArtworkPending)
@@ -427,6 +689,12 @@ BarWidget {
         artworkData[artworkId] = trackArtDataUrl
         trackArtworkData = artworkData
       }
+    } else if (kind === "search") {
+      applySearchResult(message)
+    } else if (kind === "mixes") {
+      applyMixesResult(message)
+    } else if (kind === "collection") {
+      applyCollectionResult(message)
     } else if (kind === "like") {
       likeBusy = false
       if (message.ok !== true) lastError = String(message.error || "SoundCloud could not update this like")
@@ -473,20 +741,191 @@ BarWidget {
   implicitWidth: row.implicitWidth + Style.space(14)
   implicitHeight: barSize
 
+  // Now-playing details in the bar itself (horizontal bars only).
+  readonly property bool hasBarDetails: !root.vertical && root.hasTrack
+  readonly property bool showNowPlaying: hasBarDetails && root.setting("showTitle", true) !== false
+  readonly property bool showBarArt: showNowPlaying && root.artDataUrl !== ""
+
+  readonly property bool showBarControls: hasBarDetails && root.signedIn
+    && root.setting("showControls", true) !== false
+
   Row {
     id: row
     anchors.centerIn: parent
     spacing: Style.space(6)
+    z: 1
 
     Text {
       anchors.verticalCenter: parent.verticalCenter
+      visible: !root.showBarArt
       textFormat: Text.PlainText
       text: ""
-      color: SoundCloudModel.barIconColor(root.playing, Color.accent, root.bar.barForeground)
+      color: SoundCloudModel.barIconColor(root.playing, Commons.Color.accent, root.bar.barForeground)
       font.family: root.bar.fontFamily
       font.pixelSize: Style.font.body
     }
 
+    Image {
+      id: barArt
+      anchors.verticalCenter: parent.verticalCenter
+      visible: root.showBarArt
+      width: Math.round(root.barSize * 0.62)
+      height: width
+      fillMode: Image.PreserveAspectCrop
+      asynchronous: true
+      smooth: true
+      sourceSize.width: 64
+      sourceSize.height: 64
+      source: root.showBarArt ? root.artDataUrl : ""
+      opacity: root.playing ? 1 : 0.6
+    }
+
+    Item {
+      id: marquee
+      anchors.verticalCenter: parent.verticalCenter
+      visible: root.showNowPlaying
+      readonly property real maxWidth: Style.space(Math.max(0, Number(root.setting("titleWidth", 170)) || 170))
+      readonly property real overflow: Math.max(0, marqueeText.implicitWidth - maxWidth)
+      width: visible ? Math.min(marqueeText.implicitWidth, maxWidth) : 0
+      height: marqueeText.implicitHeight
+      clip: true
+
+      Text {
+        id: marqueeText
+        textFormat: Text.PlainText
+        text: root.label
+        color: root.bar.barForeground
+        opacity: root.playing ? 1 : 0.6
+        font.family: root.bar.fontFamily
+        font.pixelSize: Style.font.bodySmall
+        onTextChanged: {
+          x = 0
+          if (marqueeAnimation.running) marqueeAnimation.restart()
+        }
+      }
+
+      // Scroll long titles back and forth, pausing at each end.
+      SequentialAnimation {
+        id: marqueeAnimation
+        running: marquee.visible && marquee.overflow > 0 && root.playing && !Style.reduceMotion
+        loops: Animation.Infinite
+        onRunningChanged: if (!running) marqueeText.x = 0
+        PauseAnimation { duration: 2000 }
+        NumberAnimation {
+          target: marqueeText
+          property: "x"
+          from: 0
+          to: -marquee.overflow
+          duration: Math.max(1200, marquee.overflow * 35)
+          easing.type: Easing.Linear
+        }
+        PauseAnimation { duration: 1500 }
+        NumberAnimation {
+          target: marqueeText
+          property: "x"
+          to: 0
+          duration: 500
+          easing.type: Easing.InOutQuad
+        }
+      }
+    }
+
+    Text {
+      id: barPrevious
+      anchors.verticalCenter: parent.verticalCenter
+      leftPadding: Style.space(2)
+      rightPadding: Style.space(2)
+      visible: root.showBarControls
+      textFormat: Text.PlainText
+      text: "󰒮"
+      color: barPreviousMouse.containsMouse ? Commons.Color.accent : root.bar.barForeground
+      opacity: root.actionBusy ? 0.4 : 1
+      font.family: root.bar.fontFamily
+      font.pixelSize: Style.font.icon
+
+      MouseArea {
+        id: barPreviousMouse
+        anchors.fill: parent
+        anchors.margins: -Style.space(3)
+        hoverEnabled: true
+        cursorShape: Qt.PointingHandCursor
+        onClicked: root.runAction("previous")
+      }
+    }
+
+    Text {
+      id: barPlayPause
+      anchors.verticalCenter: parent.verticalCenter
+      leftPadding: Style.space(2)
+      rightPadding: Style.space(2)
+      visible: root.showBarControls
+      textFormat: Text.PlainText
+      text: root.playIcon
+      color: barPlayPauseMouse.containsMouse ? Commons.Color.accent : root.bar.barForeground
+      opacity: root.actionBusy ? 0.4 : 1
+      font.family: root.bar.fontFamily
+      font.pixelSize: Style.font.icon
+
+      MouseArea {
+        id: barPlayPauseMouse
+        anchors.fill: parent
+        anchors.margins: -Style.space(3)
+        hoverEnabled: true
+        cursorShape: Qt.PointingHandCursor
+        onClicked: root.runAction("play-pause")
+        onWheel: function(wheel) {
+          root.setVolume(root.volume + (wheel.angleDelta.y > 0 ? 0.05 : -0.05))
+          root.bar.showTooltip(root, "Volume " + Math.round(root.volume * 100) + "%")
+        }
+        onExited: root.bar.hideTooltip(root)
+      }
+    }
+
+    Text {
+      id: barNext
+      anchors.verticalCenter: parent.verticalCenter
+      leftPadding: Style.space(2)
+      rightPadding: Style.space(2)
+      visible: root.showBarControls
+      textFormat: Text.PlainText
+      text: "󰒭"
+      color: barNextMouse.containsMouse ? Commons.Color.accent : root.bar.barForeground
+      opacity: root.actionBusy ? 0.4 : 1
+      font.family: root.bar.fontFamily
+      font.pixelSize: Style.font.icon
+
+      MouseArea {
+        id: barNextMouse
+        anchors.fill: parent
+        anchors.margins: -Style.space(3)
+        hoverEnabled: true
+        cursorShape: Qt.PointingHandCursor
+        onClicked: root.runAction("next")
+      }
+    }
+
+    Text {
+      id: barLike
+      anchors.verticalCenter: parent.verticalCenter
+      leftPadding: Style.space(2)
+      rightPadding: Style.space(2)
+      visible: root.showBarControls && root.playbackId !== ""
+      textFormat: Text.PlainText
+      text: "󰋑"
+      color: barLikeMouse.containsMouse ? Commons.Color.accent : root.liked ? Commons.Color.accent : root.bar.barForeground
+      opacity: root.likeBusy ? 0.5 : 1
+      font.family: root.bar.fontFamily
+      font.pixelSize: Style.font.icon
+
+      MouseArea {
+        id: barLikeMouse
+        anchors.fill: parent
+        anchors.margins: -Style.space(3)
+        hoverEnabled: true
+        cursorShape: Qt.PointingHandCursor
+        onClicked: root.toggleLike()
+      }
+    }
   }
 
   MouseArea {
@@ -508,14 +947,17 @@ BarWidget {
     onExited: root.bar.hideTooltip(root)
   }
 
-  PopupCard {
+  // A layer-shell panel, unlike an xdg popup, takes keyboard focus when it
+  // opens, so the search box can be typed into right away.
+  KeyboardPanel {
     id: popup
+    focusTarget: root.selectedTab === "search" ? searchField : null
     anchorItem: root
     bar: root.bar
     owner: root
     open: root.popupOpen
-    contentWidth: popup.fittedContentWidth(Style.space(408))
-    contentHeight: popup.fittedContentHeight(Style.space(480))
+    contentWidth: popup.fittedContentWidth(Style.space(440))
+    contentHeight: popup.fittedContentHeight(Style.space(560))
 
     Column {
       id: content
@@ -524,14 +966,16 @@ BarWidget {
 
       Row {
         width: parent.width
-        spacing: Style.space(10)
+        spacing: Style.space(12)
+        visible: !root.signedIn || root.hasTrack
 
         BorderSurface {
-          width: Style.space(68)
-          height: Style.space(68)
+          id: playerArtwork
+          width: Style.space(88)
+          height: width
           radius: Style.spacing.labelGap
-          color: Style.normalFillFor(root.bar.foreground, Color.accent)
-          borderSpec: Border.controlSpec("normal", root.bar.foreground, Color.accent)
+          color: Style.normalFillFor(root.bar.foreground, Commons.Color.accent)
+          borderSpec: Border.controlSpec("normal", root.bar.foreground, Commons.Color.accent)
 
           Image {
             anchors.fill: parent
@@ -556,112 +1000,141 @@ BarWidget {
         }
 
         Column {
-          width: parent.width - Style.space(78)
-            - (likeButton.visible ? likeButton.width + parent.spacing : 0)
+          width: parent.width - playerArtwork.width - parent.spacing
           anchors.verticalCenter: parent.verticalCenter
-          spacing: Style.space(3)
+          spacing: Style.space(5)
 
-          Text {
+          Row {
             width: parent.width
-            textFormat: Text.PlainText
-            text: root.title || (root.running && root.loggedIn ? "Nothing playing" : "SoundCloud")
-            color: root.bar.foreground
-            font.family: root.bar.fontFamily
-            font.pixelSize: Style.font.subtitle
-            font.bold: true
-            elide: Text.ElideRight
+            spacing: Style.space(10)
+
+            Text {
+              width: parent.width - (likeButton.visible ? likeButton.width + parent.spacing : 0)
+              textFormat: Text.PlainText
+              text: root.title || "SoundCloud"
+              color: root.bar.foreground
+              font.family: root.bar.fontFamily
+              font.pixelSize: Style.font.subtitle
+              font.bold: true
+              elide: Text.ElideRight
+            }
+
+            Text {
+              id: likeButton
+              anchors.verticalCenter: parent.verticalCenter
+              visible: root.signedIn && root.playbackId !== ""
+              textFormat: Text.PlainText
+              text: "󰋑"
+              color: root.liked ? Commons.Color.accent : root.bar.foreground
+              opacity: root.likeBusy ? 0.5 : 1
+              font.family: root.bar.fontFamily
+              font.pixelSize: Style.font.icon
+
+              MouseArea {
+                anchors.fill: parent
+                anchors.margins: -Style.space(4)
+                cursorShape: Qt.PointingHandCursor
+                enabled: !root.likeBusy
+                onClicked: root.toggleLike()
+              }
+            }
           }
 
           Text {
             width: parent.width
             textFormat: Text.PlainText
-            text: SoundCloudModel.pendingLabel(root.playbackState) || root.artist || (!root.running ? (root.launchingBackend ? "Connecting…" : "Not connected") : (!root.loggedIn ? "Sign in once to continue" : "Nothing playing"))
+            text: SoundCloudModel.pendingLabel(root.playbackState) || root.artist || (!root.running ? (root.launchingBackend ? "Connecting…" : "Not connected") : (!root.loggedIn ? "Sign in once to continue" : ""))
             color: root.dim
             font.family: root.bar.fontFamily
             font.pixelSize: Style.font.bodySmall
             elide: Text.ElideRight
           }
-        }
 
-        Text {
-          id: likeButton
-          anchors.verticalCenter: parent.verticalCenter
-          visible: root.running && root.loggedIn && root.playbackId !== ""
-          textFormat: Text.PlainText
-          text: "󰋑"
-          color: root.liked ? Color.accent : root.bar.foreground
-          opacity: root.likeBusy ? 0.5 : 1
-          font.family: root.bar.fontFamily
-          font.pixelSize: Style.font.icon
+          Item {
+            width: parent.width
+            height: playbackControls.implicitHeight
+            visible: root.signedIn
 
-          MouseArea {
-            anchors.fill: parent
-            anchors.margins: -Style.space(4)
-            cursorShape: Qt.PointingHandCursor
-            enabled: !root.likeBusy
-            onClicked: root.toggleLike()
+            Row {
+              id: playbackControls
+              spacing: Style.space(4)
+
+              Button {
+                anchors.verticalCenter: parent.verticalCenter
+                iconText: "󰒮"
+                foreground: root.bar.foreground
+                enabled: !root.actionBusy
+                opacity: enabled ? 1 : 0.4
+                onClicked: root.runAction("previous")
+              }
+              Rectangle {
+                anchors.verticalCenter: parent.verticalCenter
+                width: Style.space(36)
+                height: width
+                radius: width / 2
+                color: playPauseMouse.containsMouse ? Qt.lighter(Commons.Color.accent, 1.15) : Commons.Color.accent
+                enabled: !root.actionBusy
+                opacity: enabled ? 1 : 0.4
+
+                Text {
+                  anchors.centerIn: parent
+                  textFormat: Text.PlainText
+                  text: root.playIcon
+                  color: root.bar.background
+                  font.family: root.bar.fontFamily
+                  font.pixelSize: Style.font.iconLarge
+                }
+
+                MouseArea {
+                  id: playPauseMouse
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: root.runAction("play-pause")
+                }
+              }
+              Button {
+                anchors.verticalCenter: parent.verticalCenter
+                iconText: "󰒭"
+                foreground: root.bar.foreground
+                enabled: !root.actionBusy
+                opacity: enabled ? 1 : 0.4
+                onClicked: root.runAction("next")
+              }
+            }
+
+            Row {
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              spacing: Style.space(6)
+
+              Text {
+                anchors.verticalCenter: parent.verticalCenter
+                textFormat: Text.PlainText
+                text: "󰕾"
+                color: root.dim
+                font.family: root.bar.fontFamily
+                font.pixelSize: Style.font.icon
+              }
+
+              PanelSlider {
+                anchors.verticalCenter: parent.verticalCenter
+                width: Style.space(110)
+                bar: root.bar
+                value: root.volume
+                step: 0.01
+                onMoved: function(value) { root.setVolume(value) }
+                onReleased: function(value) { root.setVolume(value) }
+              }
+            }
           }
         }
-      }
-
-      Row {
-        anchors.horizontalCenter: parent.horizontalCenter
-        spacing: Style.space(7)
-        visible: root.running && root.loggedIn
-        opacity: root.hasTrack ? 1 : 0.45
-
-        Button {
-          iconText: "󰒮"
-          foreground: root.bar.foreground
-          enabled: !root.actionBusy && root.hasTrack
-          opacity: enabled ? 1 : 0.4
-          onClicked: root.runAction("previous")
-        }
-        Rectangle {
-          anchors.verticalCenter: parent.verticalCenter
-          width: Style.space(40)
-          height: width
-          radius: width / 2
-          color: playPauseMouse.containsMouse ? Qt.lighter(Color.accent, 1.15) : Color.accent
-          enabled: !root.actionBusy && root.hasTrack
-          opacity: enabled ? 1 : 0.4
-
-          Text {
-            anchors.centerIn: parent
-            textFormat: Text.PlainText
-            text: root.playIcon
-            color: root.bar.background
-            font.family: root.bar.fontFamily
-            font.pixelSize: Style.font.iconLarge
-          }
-
-          MouseArea {
-            id: playPauseMouse
-            anchors.fill: parent
-            hoverEnabled: true
-            cursorShape: Qt.PointingHandCursor
-            onClicked: root.runAction("play-pause")
-          }
-        }
-        Button {
-          iconText: "󰒭"
-          foreground: root.bar.foreground
-          enabled: !root.actionBusy && root.hasTrack
-          opacity: enabled ? 1 : 0.4
-          onClicked: root.runAction("next")
-        }
-      }
-
-      PanelSeparator {
-        visible: root.running && root.loggedIn
-        foreground: root.bar.foreground
       }
 
       Column {
         width: parent.width
         spacing: Style.space(3)
-        visible: root.running && root.loggedIn
-        opacity: root.hasTrack ? 1 : 0.45
+        visible: root.signedIn && root.hasTrack
 
         Canvas {
           id: waveform
@@ -673,7 +1146,7 @@ BarWidget {
             : 0
 
           property var levels: root.waveformLevels
-          property color playedColor: Color.accent
+          property color playedColor: Commons.Color.accent
 
           onPlayedRatioChanged: requestPaint()
           onLevelsChanged: requestPaint()
@@ -717,7 +1190,7 @@ BarWidget {
           MouseArea {
             anchors.fill: parent
             cursorShape: Qt.PointingHandCursor
-            enabled: root.hasTrack && root.duration > 0 && !root.actionBusy
+            enabled: root.duration > 0 && !root.actionBusy
             onClicked: function(mouse) {
               var ratio = Math.max(0, Math.min(1, mouse.x / width))
               root.position = root.duration * ratio
@@ -750,24 +1223,166 @@ BarWidget {
         }
       }
 
-      Row {
-        spacing: Style.space(8)
-        visible: root.running && root.loggedIn
+      Item {
+        width: parent.width
+        height: tabRow.implicitHeight
+        visible: root.signedIn
 
-        Button {
-          text: "Home"
-          foreground: root.bar.foreground
-          enabled: !root.actionBusy
-          selected: root.selectedTab === "home"
-          onClicked: root.selectTab("home")
+        Row {
+          id: tabRow
+          spacing: Style.space(4)
+
+          Button {
+            text: "Home"
+            foreground: root.bar.foreground
+            enabled: !root.actionBusy
+            selected: root.selectedTab === "home"
+            onClicked: root.selectTab("home")
+          }
+
+          Button {
+            text: "Feed"
+            foreground: root.bar.foreground
+            enabled: !root.actionBusy
+            selected: root.selectedTab === "feed"
+            onClicked: root.selectTab("feed")
+          }
+
+          Button {
+            text: "Library"
+            foreground: root.bar.foreground
+            selected: root.isLibraryTab(root.selectedTab)
+            onClicked: root.selectTab(root.lastLibraryTab)
+          }
+        }
+
+        Row {
+          anchors.right: parent.right
+          anchors.verticalCenter: parent.verticalCenter
+          spacing: Style.space(4)
+
+          Button {
+            iconText: "󰍉"
+            tooltipText: "Search"
+            foreground: root.bar.foreground
+            selected: root.selectedTab === "search"
+            onClicked: root.selectTab("search")
+          }
+
+          Button {
+            iconText: "󰑐"
+            tooltipText: "Refresh this list"
+            foreground: root.bar.foreground
+            enabled: !root.actionBusy
+            onClicked: root.refreshCurrentList()
+          }
+
+          Button {
+            iconText: "󰒝"
+            tooltipText: "Shuffle this list"
+            foreground: root.bar.foreground
+            enabled: root.canShuffle && !root.actionBusy
+            opacity: enabled ? 1 : 0.4
+            onClicked: root.shuffleCurrentList()
+          }
+        }
+      }
+
+      PanelSeparator {
+        visible: root.signedIn
+        foreground: root.bar.foreground
+      }
+
+      Item {
+        width: parent.width
+        height: libraryRow.implicitHeight
+        visible: root.signedIn && root.isLibraryTab(root.selectedTab)
+          && !root.collectionOpenIn(root.selectedTab)
+
+        Row {
+          id: libraryRow
+          spacing: Style.space(6)
+
+          Repeater {
+            model: [["likes", "Likes"], ["history", "History"], ["mixes", "Mixes"]]
+            delegate: Button {
+              required property var modelData
+              text: modelData[1]
+              fontSize: Style.font.bodySmall
+              foreground: root.bar.foreground
+              selected: root.selectedTab === modelData[0]
+              onClicked: root.selectTab(modelData[0])
+            }
+          }
         }
 
         Button {
-          text: "Feed"
+          anchors.right: parent.right
+          text: "Open on web ↗"
+          fontSize: Style.font.bodySmall
+          foreground: root.dim
+          onClicked: {
+            Quickshell.execDetached(["omarchy", "launch", "browser", "https://soundcloud.com/you/library"])
+            root.close()
+          }
+        }
+      }
+
+      TextField {
+        id: searchField
+        width: parent.width
+        visible: root.signedIn && root.selectedTab === "search"
+        foreground: root.bar.foreground
+        accent: Commons.Color.accent
+        placeholderText: root.searchKind === "playlists" ? "Search SoundCloud playlists"
+          : (root.searchKind === "users" ? "Search SoundCloud artists" : "Search SoundCloud tracks")
+        maximumLength: 120
+        onAccepted: root.runSearch(text)
+        Keys.onEscapePressed: {
+          if (text !== "") text = ""
+          else root.close()
+        }
+      }
+
+      Row {
+        spacing: Style.space(6)
+        visible: searchField.visible && !root.collectionOpenIn("search")
+
+        Repeater {
+          model: [["tracks", "Tracks"], ["playlists", "Playlists"], ["users", "Artists"]]
+          delegate: Button {
+            required property var modelData
+            text: modelData[1]
+            fontSize: Style.font.bodySmall
+            foreground: root.bar.foreground
+            selected: root.searchKind === modelData[0]
+            onClicked: root.setSearchKind(modelData[0])
+          }
+        }
+      }
+
+      Row {
+        width: parent.width
+        spacing: Style.space(8)
+        visible: root.signedIn && root.collectionOpenIn(root.selectedTab)
+
+        Button {
+          id: collectionBack
+          iconText: "󰅁"
           foreground: root.bar.foreground
-          enabled: !root.actionBusy
-          selected: root.selectedTab === "feed"
-          onClicked: root.selectTab("feed")
+          onClicked: root.closeCollection()
+        }
+
+        Text {
+          anchors.verticalCenter: parent.verticalCenter
+          width: parent.width - collectionBack.width - parent.spacing
+          textFormat: Text.PlainText
+          text: root.openedCollection ? root.openedCollection.title : ""
+          color: root.bar.foreground
+          font.family: root.bar.fontFamily
+          font.pixelSize: Style.font.body
+          font.bold: true
+          elide: Text.ElideRight
         }
       }
 
@@ -775,7 +1390,7 @@ BarWidget {
         width: parent.width
         height: Math.max(0, parent.height - y - (errorText.visible
           ? errorText.implicitHeight + parent.spacing : 0))
-        visible: root.running && root.loggedIn
+        visible: root.signedIn
 
         ListView {
           id: trackList
@@ -820,7 +1435,7 @@ BarWidget {
             Rectangle {
               anchors.fill: parent
               radius: Style.spacing.labelGap
-              color: Style.hoverFillFor(root.bar.foreground, Color.accent)
+              color: Style.hoverFillFor(root.bar.foreground, Commons.Color.accent)
               visible: trackMouse.enabled && trackMouse.containsMouse
             }
 
@@ -831,7 +1446,7 @@ BarWidget {
               width: Style.space(3)
               height: Style.space(40)
               radius: width / 2
-              color: Color.accent
+              color: Commons.Color.accent
               visible: isCurrent
             }
 
@@ -843,8 +1458,8 @@ BarWidget {
               anchors.leftMargin: Style.space(6)
               anchors.verticalCenter: parent.verticalCenter
               radius: Style.spacing.labelGap
-              color: Style.normalFillFor(root.bar.foreground, Color.accent)
-              borderSpec: Border.controlSpec("normal", root.bar.foreground, Color.accent)
+              color: Style.normalFillFor(root.bar.foreground, Commons.Color.accent)
+              borderSpec: Border.controlSpec("normal", root.bar.foreground, Commons.Color.accent)
 
               Image {
                 anchors.fill: parent
@@ -880,7 +1495,7 @@ BarWidget {
                 width: parent.width
                 text: track.title || "Untitled"
                 textFormat: Text.PlainText
-                color: isCurrent ? Color.accent : root.bar.foreground
+                color: isCurrent ? Commons.Color.accent : root.bar.foreground
                 font.bold: isCurrent
                 font.family: root.bar.fontFamily
                 font.pixelSize: Style.font.body
@@ -891,7 +1506,7 @@ BarWidget {
                 width: parent.width
                 text: pendingLabel || (failed ? root.lastError || "Could not play this track" : root.trackDetails(track))
                 textFormat: Text.PlainText
-                color: failed ? root.bar.urgent : (pendingLabel ? Color.accent : root.dim)
+                color: failed ? root.bar.urgent : (pendingLabel ? Commons.Color.accent : root.dim)
                 font.family: root.bar.fontFamily
                 font.pixelSize: Style.font.caption
                 elide: Text.ElideRight
@@ -903,7 +1518,7 @@ BarWidget {
               anchors.right: parent.right
               anchors.rightMargin: Style.space(6)
               anchors.verticalCenter: parent.verticalCenter
-              text: root.trackDuration(track)
+              text: track.collection ? "󰅂" : root.trackDuration(track)
               textFormat: Text.PlainText
               color: root.dim
               font.family: root.bar.fontFamily
@@ -915,10 +1530,11 @@ BarWidget {
               anchors.fill: parent
               hoverEnabled: true
               cursorShape: Qt.PointingHandCursor
-              enabled: (!root.actionBusy || root.selectionBusy)
-                && /^soundcloud:tracks:[1-9][0-9]*$/.test(String(track.playbackId || ""))
+              enabled: track.collection === true || ((!root.actionBusy || root.selectionBusy)
+                && /^soundcloud:tracks:[1-9][0-9]*$/.test(String(track.playbackId || "")))
               onClicked: {
-                root.runAction("play", modelData.playbackId)
+                if (track.collection === true) root.openCollection(modelData)
+                else root.runAction("play", modelData.playbackId)
               }
             }
           }
@@ -938,7 +1554,9 @@ BarWidget {
           anchors.centerIn: parent
           visible: root.tracksLoading && root.tracks.length === 0
           textFormat: Text.PlainText
-          text: "Loading " + (root.selectedTab === "home" ? "Home" : "Feed") + "…"
+          text: root.collectionOpenIn(root.selectedTab) ? "Loading tracks…"
+            : (root.selectedTab === "search" ? "Searching…"
+            : "Loading " + ({ home: "Home", feed: "Feed", likes: "Likes", history: "History", mixes: "your mixes" })[root.selectedTab] + "…")
           color: root.dim
           font.family: root.bar.fontFamily
           font.pixelSize: Style.font.body
@@ -951,8 +1569,14 @@ BarWidget {
 
           Text {
             anchors.horizontalCenter: parent.horizontalCenter
+            width: Math.min(implicitWidth, trackList.width)
+            elide: Text.ElideRight
             textFormat: Text.PlainText
-            text: "No tracks found"
+            text: root.selectedTab === "likes" ? "No liked tracks yet"
+              : root.selectedTab === "history" ? "No listening history yet"
+              : (root.selectedTab === "mixes" && !root.collectionOpenIn("mixes") ? "No mixes yet"
+              : (root.selectedTab !== "search" || root.collectionOpenIn("search") ? "No tracks found"
+              : (root.searchQuery === "" ? "Type a search and press Enter" : "No results for “" + root.searchQuery + "”")))
             color: root.dim
             font.family: root.bar.fontFamily
             font.pixelSize: Style.font.body
@@ -961,9 +1585,10 @@ BarWidget {
           Button {
             anchors.horizontalCenter: parent.horizontalCenter
             text: "Retry"
+            visible: root.selectedTab !== "search" || root.searchQuery !== ""
             foreground: root.bar.foreground
             enabled: !root.actionBusy
-            onClicked: root.selectTab(root.selectedTab)
+            onClicked: root.refreshCurrentList()
           }
         }
       }
@@ -972,7 +1597,7 @@ BarWidget {
         width: parent.width
         visible: root.running && !root.loggedIn
         textFormat: Text.PlainText
-        text: "A SoundCloud window opens. Sign in there once, then close it. Playback keeps running and you stay signed in."
+        text: "A SoundCloud window opens. Sign in there once, then close it. You stay signed in."
         color: root.dim
         font.family: root.bar.fontFamily
         font.pixelSize: Style.font.caption
@@ -982,7 +1607,7 @@ BarWidget {
 
       Button {
         anchors.horizontalCenter: parent.horizontalCenter
-        visible: !root.running || !root.loggedIn
+        visible: !root.signedIn
         text: root.running ? "Show SoundCloud sign in" : "Connect"
         foreground: root.bar.foreground
         enabled: !root.actionBusy
@@ -1002,6 +1627,27 @@ BarWidget {
         wrapMode: Text.WordWrap
       }
 
+    }
+  }
+
+  // Coalesce slider drags and wheel ticks into one volume command.
+  Timer {
+    id: volumeSendTimer
+    interval: 90
+    repeat: false
+    onTriggered: root.sendCommand("volume:" + root.volume.toFixed(2), "volume")
+  }
+
+  Timer {
+    id: searchFocusTimer
+    property int attempts: 0
+    interval: 40
+    repeat: true
+    onTriggered: {
+      attempts += 1
+      if (root.popupOpen && root.selectedTab === "search" && searchField.visible)
+        searchField.forceActiveFocus()
+      if (searchField.activeFocus || attempts >= 15 || !root.popupOpen) stop()
     }
   }
 
@@ -1058,6 +1704,13 @@ BarWidget {
     onTriggered: {
       root.socketProbePending = false
       root.reconnectAttempt = Math.min(14, root.reconnectAttempt + 1)
+      // ensure/launch can exit 0 before the daemon is ready — or after it crashed.
+      // Stop saying "Connecting…" once probes have had a fair chance.
+      if (root.launchingBackend && root.reconnectAttempt >= 14 && !root.backendConnected) {
+        root.launchingBackend = false
+        root.actionBusy = false
+        if (!root.lastError) root.lastError = "Could not connect to SoundCloud"
+      }
       socketLoader.active = false
       socketLoader.active = true
     }
